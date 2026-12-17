@@ -124,6 +124,10 @@ class FeedSource(Source):
     def feed_size(self) -> int:
         return len(self._feed)
 
+    def cached_jobs(self) -> list[Vacancy]:
+        """Для просмотра по кнопке. Не загружаем данные и не показываем просроченный кэш."""
+        return self._feed if time.monotonic() - self._fetched_at <= self.feed_ttl else []
+
     @abstractmethod
     async def fetch_feed(self) -> list[Vacancy]:
         """Вся свежая лента площадки."""

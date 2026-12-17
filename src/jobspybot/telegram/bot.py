@@ -131,9 +131,8 @@ COMMANDS = [
 BOT_NAME = r.BRAND
 BOT_DESCRIPTION = (
     "JobSpy — личный агент по поиску работы.\n\n"
-    "• 15 сайтов и Telegram-каналов: Беларусь, Россия, Казахстан, Грузия, Польша "
-    "и удалёнка по миру\n"
-    "• ИИ читает каждую вакансию и оценивает шанс на оффер под твоё резюме\n"
+    "• Ищу на сайтах вакансий и карьерных страницах компаний, включая игровые студии\n"
+    "• Сравниваю требования с твоим опытом и навыками\n"
     "• Предупреждаю, если вакансия закрыта для граждан РБ\n"
     "• Готовлю отклик: лучшее резюме и сопроводительное письмо\n\n"
     "Нажми «Старт» — настройка займёт минуту."
@@ -282,6 +281,7 @@ class Bot:
         self.extra_buttons: dict[str, tuple[str, CallbackHook]] = {}
         #: разбор фразы «хочу только гибрид…» в правку профиля (подключается модулем ИИ)
         self.on_profile_edit: EditHook | None = None
+        self.on_older: Callable[[User], Awaitable[bool]] | None = None
         #: черновик письма рекрутеру, когда на отклик неделю нет ответа (модуль ИИ)
         self.on_followup: FollowupHook | None = None
         self._pending_patch: dict[int, dict[str, Any]] = {}
@@ -1178,11 +1178,16 @@ class Bot:
             if user.paused
             else button("Пауза", data="f:pause")
         )
+        art = any(creative_roles(q) for q in user.filters.queries[: plan.max_queries])
+        active = set(user.filters.sources or self.available_sources) & set(self.available_sources)
+        older = self.on_older and art and active and self.settings.max_vacancy_age_days < 45
         await self.reply(
             user,
             text,
             inline_keyboard(
                 [button("Изменить", data="f:menu"), pause],
+                [button("Выбрать площадки", data="f:src", style=PRIMARY)] if not active else [],
+                [button("Вакансии за 45 дней", data="f:older")] if older else [],
                 [button("Статистика", data="st:show"), button("Профиль", data="pe:show")],
             ),
         )
@@ -1617,7 +1622,7 @@ class Bot:
         await self.reply(user, f"Порог ИИ: {user.filters.ai_threshold}/100")
 
     async def cmd_sources(self, user: User, args: str) -> None:
-        await self.reply(user, self._sources_text(), self._sources_markup(user.filters))
+        await self.reply(user, self._sources_text(user.filters), self._sources_markup(user.filters))
 
     async def cmd_pause(self, user: User, args: str) -> None:
         self.db.set_paused(user.id, True)
@@ -1629,17 +1634,46 @@ class Bot:
 
     # --- площадки ------------------------------------------------------------
 
-    def _sources_text(self) -> str:
-        missing = [REGISTRY[s].title for s in SOURCE_ORDER if s not in self.available_sources]
-        note = f"\n<i>Скоро: {escape(', '.join(missing))}</i>" if missing else ""
-        return "<b>Площадки</b>\nНажми, чтобы включить или выключить." + note
-
-    def _sources_markup(self, f: UserFilters) -> dict[str, Any]:
-        enabled = set(f.sources or self.available_sources)
-        options = {name: REGISTRY[name].title for name in self.available_sources}
-        return self._toggle_markup(
-            "f", "src", options, list(enabled), nav=[button(r.BACK, data="f:menu")]
+    def _sources_text(self, f: UserFilters) -> str:
+        selected = set(f.sources or self.available_sources) & set(self.available_sources)
+        title = f"<b>Площадки · {len(selected)} из {len(self.available_sources)}</b>"
+        if not selected:
+            return title + "\nВыбранные площадки сейчас недоступны. Выбери другие для поиска."
+        return (
+            title
+            + "\nНажми на название, чтобы изменить выбор. Галочка означает, что поиск включён."
         )
+
+    def _sources_markup(self, f: UserFilters, page: int = 0) -> dict[str, Any]:
+        enabled = set(f.sources or self.available_sources)
+        names = self.available_sources[12:] if page else self.available_sources[:12]
+        options = {name: REGISTRY[name].title for name in names}
+        nav = [button(r.BACK, data="f:menu")]
+        if len(self.available_sources) > 12:
+            nav.append(
+                button("← 1 / 2", data="f:src") if page else button("2 / 2 →", data="f:src:next")
+            )
+        markup = self._toggle_markup("f", "src", options, list(enabled), nav=nav)
+        if self.settings.tg_channels or any(creative_roles(q) for q in f.queries):
+            markup["inline_keyboard"].insert(-1, [button("Открыть вручную ↗", data="f:channels")])
+        return markup
+
+    def _manual_sources(self, f: UserFilters) -> dict[str, Any]:
+        rows = []
+        if any(creative_roles(q) for q in f.queries):
+            rows.append(
+                [
+                    button(
+                        "DOU · Анимация", url="https://jobs.dou.ua/vacancies/?category=Animator"
+                    ),
+                    button("DOU · Арт", url="https://jobs.dou.ua/vacancies/?category=Artist"),
+                ]
+            )
+        channels = self.settings.tg_channels
+        for i in range(0, len(channels), 2):
+            rows.append([button(f"@{ch}", url=f"https://t.me/{ch}") for ch in channels[i : i + 2]])
+        rows.append([button("← К площадкам", data="f:src")])
+        return inline_keyboard(*rows)
 
     # --- резюме --------------------------------------------------------------
 
@@ -2551,6 +2585,43 @@ class Bot:
                 f"Сейчас: <b>{current}</b>\n\nНапиши стоп-слова через запятую — вакансии с ними "
                 "в названии или компании я пропущу. «-» — очистить.",
             )
+        elif action == "channels":
+            await self.edit(
+                msg,
+                "<b>Открыть вручную</b>\nЭти ссылки не включают рассылку. "
+                "Бот не читает каналы и не отправляет их публикации в ИИ.",
+                self._manual_sources(f),
+            )
+        elif action == "older" and self.on_older:
+            if arg == "one":
+                await self.api.answer_callback(cb["id"])
+                if self.billing.remaining_today(user) == 0:
+                    await self.reply(user, "Сегодня ты уже получил все вакансии по тарифу.")
+                elif not await self.on_older(user):
+                    await self.reply(
+                        user,
+                        "В загруженных лентах пока нет других подходящих вакансий. "
+                        "Проверь выбранные площадки или загляни после следующего поиска.",
+                        inline_keyboard([button("Площадки", data="f:src")]),
+                    )
+                return
+            days = self.settings.max_vacancy_age_days
+            cost = (
+                " Одна карточка займёт одно место в дневном лимите."
+                if self.billing.plan(user).daily_vacancies
+                else ""
+            )
+            await self.edit(
+                msg,
+                f"<b>Вакансии за 45 дней</b>\nВ обычной рассылке — объявления за {days} дн. "
+                "Здесь можно по одной посмотреть более ранние творческие вакансии из последних "
+                "лент. Учитываю направление и фильтры, оценку ИИ не запрашиваю. "
+                "Набор мог закончиться." + cost,
+                inline_keyboard(
+                    [button("Показать одну", data="f:older:one", style=PRIMARY)],
+                    [button("Площадки", data="f:src"), button("Фильтры", data="f:menu")],
+                ),
+            )
         elif action == "src":
             if arg in self.available_sources:
                 enabled = [
@@ -2563,7 +2634,8 @@ class Bot:
                     # все включены — храним пустой список, чтобы новые подключались сами
                     f.sources = [] if set(enabled) >= set(self.available_sources) else enabled
                     self.db.save_filters(user.id, f)
-            await self.edit(msg, self._sources_text(), self._sources_markup(f))
+            page = int(arg == "next" or arg in self.available_sources[12:])
+            await self.edit(msg, self._sources_text(f), self._sources_markup(f, page))
         elif action == "thr":
             if arg in ("40", "50", "60", "70", "80"):
                 f.ai_threshold = int(arg)

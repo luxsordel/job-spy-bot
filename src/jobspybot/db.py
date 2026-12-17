@@ -6,6 +6,7 @@ import json
 import secrets
 import sqlite3
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -299,6 +300,18 @@ class Database:
 
     # --- вакансии ------------------------------------------------------------
 
+    @contextmanager
+    def _batch(self) -> Iterator[None]:
+        """Атомарная синхронная пачка, совместимая с autocommit и внешней транзакцией."""
+        self.conn.execute("SAVEPOINT batch")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK TO batch")
+            raise
+        finally:
+            self.conn.execute("RELEASE batch")
+
     def save_vacancies(self, vacancies: Iterable[Vacancy]) -> set[str]:
         """Сохраняет вакансии, возвращает uid тех, что встретились впервые."""
         now = utcnow().isoformat()
@@ -314,10 +327,8 @@ class Database:
         if not unique:
             return set()
 
-        # Соединение в autocommit. SAVEPOINT объединяет вставки даже внутри транзакции.
         new = set()
-        self.conn.execute("SAVEPOINT save_vacancies")
-        try:
+        with self._batch():
             for uid, v in unique.items():
                 cur = self.conn.execute(
                     "INSERT OR IGNORE INTO vacancies(uid, source, fingerprint, data, first_seen)"
@@ -332,11 +343,6 @@ class Database:
                 )
                 if cur.rowcount:
                     new.add(uid)
-        except BaseException:
-            self.conn.execute("ROLLBACK TO save_vacancies")
-            raise
-        finally:
-            self.conn.execute("RELEASE save_vacancies")
         return new
 
     def get_vacancy(self, uid: str) -> Vacancy | None:
@@ -346,7 +352,7 @@ class Database:
         if not row:
             return None
         v = Vacancy.from_dict(json.loads(row["data"]))
-        v.description = row["description"]
+        v.description = row["description"] or v.description
         return v
 
     def vacancy_rows(self, days: int) -> Iterator[str]:
@@ -564,9 +570,14 @@ class Database:
     # --- доставки -------------------------------------------------------------
 
     def known_uids(
-        self, user_id: int, vacancies: Iterable[Vacancy], *, reconsider: set[str]
+        self,
+        user_id: int,
+        vacancies: Iterable[Vacancy],
+        *,
+        reconsider: set[str],
+        older: bool = False,
     ) -> set[str]:
-        """История пачками. Повторно допускаем только слабое совпадение навыков.
+        """История пачками. В ручной подборке можно пересмотреть отказы по возрасту.
 
         Уже доставленная, скрытая, ожидающая рассылки или отклонённая ИИ копия с
         другой площадки по-прежнему блокирует повторную отправку.
@@ -584,6 +595,8 @@ class Database:
                 (user_id, *ids),
             )
             for uid, status, reason in rows:
+                if older and status == "filtered" and reason == "старая":
+                    continue
                 if (
                     uid in reconsider
                     and status == "filtered"
@@ -606,6 +619,13 @@ class Database:
     def is_known(self, user_id: int, vacancy: Vacancy) -> bool:
         """Вакансия (или её копия с другой площадки) уже обработана для пользователя."""
         return vacancy.uid in self.known_uids(user_id, [vacancy], reconsider=set())
+
+    def record_filtered(self, user_id: int, rows: list[tuple[Vacancy, str, int]]) -> None:
+        """Одна транзакция на отсев пользователя без ожидания сети под блокировкой."""
+        if rows:
+            with self._batch():
+                for vacancy, reason, score in rows:
+                    self.record(user_id, vacancy, "filtered", reason, score)
 
     def record(
         self,

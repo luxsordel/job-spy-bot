@@ -23,7 +23,8 @@ from jobspybot.http import HttpError
 from jobspybot.models import Vacancy
 from jobspybot.relevance import Fit, mismatch_reason, role_fit, user_families
 from jobspybot.sources import Source, SourceUnavailable
-from jobspybot.sources.base import FeedSource
+from jobspybot.sources.base import FeedSource, matches_query
+from jobspybot.sources.boards import BoardFeed
 
 log = logging.getLogger(__name__)
 # поиск по площадкам — отдельный раздел живого лога в админке
@@ -289,7 +290,7 @@ class Pipeline:
         wanted = self.wanted_roles(user)
         art_ai = bool(wanted & CREATIVE and self.evaluator and self.evaluator.is_ready(user))
         passed: list[tuple[int, Vacancy, Fit]] = []
-        seen_fp: set[str] = set()
+        rejected: list[tuple[Vacancy, str, int]] = []
         waiting = self.db.pending_ai_retries(user.id) if self.evaluator else set()
         reconsider = {
             v.uid
@@ -302,26 +303,29 @@ class Pipeline:
         for v in pool.values():
             if v.uid in waiting:
                 continue
-            if v.uid in known or v.fingerprint in seen_fp:
+            if v.uid in known:
                 continue
-            seen_fp.add(v.fingerprint)
-            reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days)
+            reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days, now=self.clock())
+            if reason:
+                rejected.append((v, reason, 0))
+                continue
             fit = role_fit(v.title, wanted)
-            if reason is None and fit is Fit.MISMATCH:
-                reason = mismatch_reason(v.title, wanted)
+            if fit is Fit.MISMATCH:
+                rejected.append((v, mismatch_reason(v.title, wanted), 0))
+                continue
             score = max((local_score(v, s) for s in skill_sets), default=50)
             if art_ai and fit == Fit.MATCH and creative_match(wanted, creative_roles(v.title)):
                 # При точной творческой роли краткое объявление без названий программ
                 # заслуживает проверки ИИ. Сохраняем более строгий пользовательский порог.
                 score = max(score, 33)
-            if reason is None and skill_sets and score < f.min_local_score:
+            if skill_sets and score < f.min_local_score:
                 reason = f"мало совпадений навыков ({score})"
-            if reason:
-                self.db.record(user.id, v, "filtered", reason, score)
-                stats.filtered += 1
+                rejected.append((v, reason, score))
                 continue
             passed.append((score, v, fit))
 
+        self.db.record_filtered(user.id, rejected)
+        stats.filtered += len(rejected)
         # явное совпадение роли — первым, потом по навыкам и свежести
         passed.sort(
             key=lambda c: (
@@ -331,8 +335,60 @@ class Pipeline:
             ),
             reverse=True,
         )
-        # остальные не записываются — дойдут в следующих циклах
-        return passed[:MAX_SEND_PER_CYCLE]
+        # У копий различаются локации и даты. Сначала проверяем каждую, затем
+        # оставляем лучшее совпадение, независимо от порядка опроса площадок.
+        unique = {}
+        for item in passed:
+            unique.setdefault(item[1].fingerprint, item)
+            if len(unique) >= MAX_SEND_PER_CYCLE:
+                break
+        return list(unique.values())
+
+    async def send_older(self, user: User) -> bool:
+        """Одна более ранняя творческая вакансия по кнопке, без опроса площадок и ИИ."""
+        if self.billing and self.billing.remaining_today(user) == 0:
+            return False
+        queries = [q for q in self.queries(user) if creative_roles(q)]
+        if not queries:
+            return False
+        roles = user_families(queries)
+        now = self.clock()
+        cutoff = now - timedelta(days=self.settings.max_vacancy_age_days)
+        skills = [r.skills for r in self.db.get_resumes(user.id) if r.skills]
+        f = user.filters
+        if f.skills:
+            skills.append(f.skills)
+        picks = []
+        for name in f.sources or self.sources:
+            source = self.sources.get(name)
+            if not isinstance(source, BoardFeed):
+                continue
+            for v in source.cached_jobs():
+                if not v.published_at or v.published_at >= cutoff:
+                    continue
+                if check(v, f, max_age_days=45, now=now):
+                    continue
+                if not any(matches_query(q, v.title) for q in queries):
+                    continue
+                if role_fit(v.title, roles) is not Fit.MATCH:
+                    continue
+                score = max((local_score(v, s) for s in skills), default=50)
+                if max(score, 33) >= f.min_local_score:
+                    picks.append((score, v))
+        known = self.db.known_uids(user.id, (v for _, v in picks), reconsider=set(), older=True)
+        picks.sort(key=lambda entry: (entry[0], entry[1].published_at), reverse=True)
+        for score, v in picks:
+            if v.uid in known:
+                continue
+            self.db.save_vacancies([v])
+            return await self.deliver(
+                user,
+                v,
+                score,
+                "По твоему запросу · без оценки ИИ. Проверь, ещё ли открыт набор.",
+                on_demand=True,
+            )
+        return False
 
     # --- рассылка ------------------------------------------------------------
 
@@ -344,8 +400,10 @@ class Pipeline:
         extra: str = "",
         ai_score: int | None = None,
         stats: CycleStats | None = None,
+        *,
+        on_demand: bool = False,
     ) -> bool:
-        if notify.hold(user.filters, self.clock()):
+        if not on_demand and notify.hold(user.filters, self.clock()):
             # тихие часы или дайджест: отложить; оценка ИИ хранится в reason
             self.db.record(
                 user.id, vacancy, "queued", extra, ai_score if ai_score is not None else score

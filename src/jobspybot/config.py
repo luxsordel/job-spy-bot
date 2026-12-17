@@ -173,8 +173,12 @@ def _csv(env: Mapping[str, str], key: str) -> list[str]:
     return [p.strip() for p in env.get(key, "").split(",") if p.strip()]
 
 
-#: открытые Telegram-каналы с вакансиями, проверенные 2026-11-20: отдают веб-превью t.me/s/
+#: Справочник для перехода вручную. Бот не загружает публикации каналов.
 DEFAULT_TG_CHANNELS = (
+    "artisthh",
+    "artistsvacancies",
+    "rabota_v_gamedeve",
+    "job_2dfa",
     "geekjobs",
     "forproducts",
     "jobforjunior",

@@ -144,6 +144,7 @@ async def run(settings: Settings, runtime: Runtime | None = None) -> bool:
     billing = Billing(db, settings)
     bot = Bot(api, db, settings, list(sources), billing)
     pipeline = Pipeline(db, sources, bot, settings, billing=billing)
+    bot.on_older = pipeline.send_older
 
     # ошибки и важные события — админу в Telegram (#21)
     alerts = AdminAlerts(cooldown_s=settings.guard.alert_cooldown_min * 60)
