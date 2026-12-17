@@ -5,6 +5,7 @@
 
 from jobspybot.sources import (  # noqa: F401
     creative_rss,
+    gametracker,
     getmatch,
     habr,
     hh,
@@ -47,6 +48,7 @@ SOURCE_ORDER = (
     "findgamejobs",
     "workwithindies",
     "gamescareer",
+    "gametracker",
     "greenhouse",
     "lever",
     "ashby",

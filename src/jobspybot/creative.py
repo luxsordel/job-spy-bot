@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
+from jobspybot.models import Vacancy
+
 # Ключ храним в коротком callback. Первое название — английский запрос,
 # второе — его вариант для площадок с русскоязычным поиском.
 SPECIALTIES = {
@@ -115,6 +117,30 @@ def creative_match(wanted: frozenset[str], found: frozenset[str]) -> bool:
     if "artist" in wanted and found & {"art2", "art3", "concept", "illustr", "story"}:
         return True
     return bool("animation" in wanted and found & {"anim2", "anim3"})
+
+
+_DRAWN = re.compile(
+    r"\b(?:tv\s*paint|toon\s*boom(?: harmony)?|spine\s*2d|2d animation|"
+    r"hand[- ]drawn animation|покадров\w* анимаци\w*|рисованн\w* анимаци\w*)\b",
+    re.I,
+)
+_AMBIGUOUS = re.compile(
+    r"\b(?:3[dд]|maya|mocap|motion capture|technical animator|техническ\w* аниматор\w*|"
+    r"no (?:experience (?:in|with) )?(?:tv\s*paint|toon\s*boom|2d animation)|"
+    r"(?:tv\s*paint|toon\s*boom(?: harmony)?) (?:is )?not (?:used|required))\b",
+    re.I,
+)
+
+
+def matching_title(vacancy: Vacancy) -> str:
+    """Уточняет общую должность по технике только для сопоставления, сохраняя оригинал."""
+    title = vacancy.title
+    if creative_roles(title) != {"animation"}:
+        return title
+    detail = " ".join((*vacancy.skills, vacancy.description or vacancy.snippet))[:4000]
+    if _DRAWN.search(detail) and not _AMBIGUOUS.search(f"{title} {detail}"):
+        return f"2D {title}"
+    return title
 
 
 def excluded_title(title: str) -> bool:

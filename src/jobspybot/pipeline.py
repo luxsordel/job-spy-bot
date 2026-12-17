@@ -16,7 +16,13 @@ from jobspybot import notify
 from jobspybot.ai.service import Analysis
 from jobspybot.billing import Billing
 from jobspybot.config import Settings
-from jobspybot.creative import CREATIVE, creative_match, creative_roles, search_terms
+from jobspybot.creative import (
+    CREATIVE,
+    creative_match,
+    creative_roles,
+    matching_title,
+    search_terms,
+)
 from jobspybot.db import Database, User
 from jobspybot.filters import check, local_score
 from jobspybot.http import HttpError
@@ -297,7 +303,7 @@ class Pipeline:
             for v in pool.values()
             if art_ai
             and f.min_local_score <= 33
-            and creative_match(wanted, creative_roles(v.title))
+            and creative_match(wanted, creative_roles(matching_title(v)))
         }
         known = self.db.known_uids(user.id, pool.values(), reconsider=reconsider)
         now = self.clock()
@@ -310,12 +316,13 @@ class Pipeline:
             if reason:
                 rejected.append((v, reason, 0))
                 continue
-            fit = role_fit(v.title, wanted)
+            title = matching_title(v) if wanted & CREATIVE else v.title
+            fit = role_fit(title, wanted)
             if fit is Fit.MISMATCH:
                 rejected.append((v, mismatch_reason(v.title, wanted), 0))
                 continue
             score = max((local_score(v, s) for s in skill_sets), default=50)
-            if art_ai and fit == Fit.MATCH and creative_match(wanted, creative_roles(v.title)):
+            if art_ai and fit == Fit.MATCH and creative_match(wanted, creative_roles(title)):
                 # При точной творческой роли краткое объявление без названий программ
                 # заслуживает проверки ИИ. Сохраняем более строгий пользовательский порог.
                 score = max(score, 33)
@@ -369,9 +376,10 @@ class Pipeline:
                     continue
                 if check(v, f, max_age_days=45, now=now):
                     continue
-                if not any(matches_query(q, v.title) for q in queries):
+                title = matching_title(v)
+                if not any(matches_query(q, title) for q in queries):
                     continue
-                if role_fit(v.title, roles) is not Fit.MATCH:
+                if role_fit(title, roles) is not Fit.MATCH:
                     continue
                 score = max((local_score(v, s) for s in skills), default=50)
                 if max(score, 33) >= f.min_local_score:

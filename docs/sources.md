@@ -1,12 +1,13 @@
 # Поиск и диагностика площадок
 
-## Новые источники в 1.1.0
+## Ленты и карьерные страницы
 
 | Код в `ENABLED_SOURCES` | Содержимое | Кэш в процессе |
 |---|---|---|
 | `findgamejobs` | [FindGameJobs](https://findgamejobs.com/alerts), Animation, Art, Entry-level и Engineering | 6 ч |
 | `workwithindies` | [Work With Indies](https://www.workwithindies.com/careers/rss.xml), вакансии независимых студий | 2 ч |
 | `gamescareer` | [Games-Career](https://www.games-career.com/FeedsRss/), общая RSS-лента | 6 ч |
+| `gametracker` | [Gaming Industry Job Tracker](https://jobs.christran.gg/docs), игры и анимация | 1 ч |
 | `realworkfromanywhere` | [Real Work From Anywhere](https://www.realworkfromanywhere.com/rss-feeds), общая лента | 6 ч |
 | `jobicy` | [Jobicy Jobs API](https://jobicy.com/jobs-rss-feed), общая выборка и дизайн | 1 ч |
 | `greenhouse` | [Greenhouse Job Board API](https://developers.greenhouse.io/job-board.html), семь компаний | 1 ч |
@@ -25,6 +26,20 @@
 Для дат берутся `first_published`, `createdAt` у Lever и `publishedAt` у Ashby.
 У Ashby рассматриваются только записи с `isListed=true`. Если дата не указана,
 ручная подборка за 45 дней объявление не показывает.
+
+В версии 1.2.0 у Gaming Industry Job Tracker четыре фиксированных запроса к `/api/jobs`.
+Это первые страницы по словам «animator» и «2D», удалённым вакансиям в Art & Animation
+и общей удалёнке. В каждой до 100 объявлений, часть совпадает. Запросы пользователей,
+резюме и профили в этот API не передаются. Мы берём только открытые позиции с корректной
+датой публикации `releasedDate`. Дата обнаружения `firstSeenAt` может отставать на годы.
+Заголовок открывает страницу работодателя. Внизу карточки размещена ссылка на
+[источник данных](https://jobs.christran.gg).
+
+Верхняя граница возраста в автопоиске задаётся параметром `MAX_VACANCY_AGE_DAYS`.
+В «Поиск → Вакансии за 45 дней» доступны более ранние объявления из свежего кэша
+этих лент. Одна карточка расходует одно место в дневном лимите вакансий.
+Кнопка «Что приложить» использует уже показанную карточку, учитывает специализацию
+и отдельные слова в описании. Она не пересылает портфолио и не запускает ИИ.
 
 ### Список работодателей
 
@@ -51,6 +66,12 @@ Hirify исключён из сбора согласно [условиям се�
 См. [правила Telegram](https://telegram.org/tos/content-licensing) и
 [пункт 2.5 условий DOU](https://dou.ua/legal/).
 
+В разделе «Открыть вручную» для творческих направлений есть ссылки на
+[AnimatedJobs](https://animatedjobs.com/), [Animationclub](https://animationclub.school/jobs/)
+и [Remote Game Jobs](https://remotegamejobs.com/). В зависимости от специализации
+бот также предложит [ConnectVFX](https://www.connectvfx.app/jobs/animator-jobs-worldwide)
+или [Illustration Jobs](https://illustration-jobs.com/). Эти ссылки не запускают автосбор.
+
 На 17 декабря 2026 года jobs.ge возвращал HTTP 410. Адаптер сохранён для явной
 проверки через `ENABLED_SOURCES=jobs_ge` после восстановления сервиса.
 
@@ -59,7 +80,7 @@ Hirify исключён из сбора согласно [условиям се�
 В чистом окружении PowerShell из корня проекта с установленными зависимостями выполните
 
 ```powershell
-$env:ENABLED_SOURCES = 'findgamejobs,workwithindies,gamescareer,realworkfromanywhere,jobicy,greenhouse,lever,ashby'
+$env:ENABLED_SOURCES = 'findgamejobs,workwithindies,gamescareer,gametracker,realworkfromanywhere,jobicy,greenhouse,lever,ashby'
 python -X utf8 -m jobspybot --env NUL check-sources --strict "2d animator"
 ```
 
@@ -68,7 +89,7 @@ python -X utf8 -m jobspybot --env NUL check-sources --strict "2d animator"
 На Linux можно запустить отдельный процесс с переменной окружения
 
 ```bash
-ENABLED_SOURCES=findgamejobs,workwithindies,gamescareer,realworkfromanywhere,jobicy,greenhouse,lever,ashby \
+ENABLED_SOURCES=findgamejobs,workwithindies,gamescareer,gametracker,realworkfromanywhere,jobicy,greenhouse,lever,ashby \
   python -m jobspybot --env /dev/null check-sources --strict "2d animator"
 ```
 
