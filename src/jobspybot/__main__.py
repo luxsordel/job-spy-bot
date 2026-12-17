@@ -9,7 +9,7 @@ import os
 import sys
 
 from jobspybot.config import ConfigError, Settings, load_env, overrides_path
-from jobspybot.http import Http
+from jobspybot.http import Http, HttpError
 from jobspybot.sources import REGISTRY, SourceUnavailable, build_sources
 from jobspybot.sources.base import FeedSource
 
@@ -27,11 +27,14 @@ async def check_sources(settings: Settings, query: str, *, strict: bool = False)
     if skipped:
         print(f"Не настроены или выключены: {', '.join(skipped)}")
     failed = 0
+    if strict and not sources:
+        print("Ошибка проверки — нет включённых площадок")
+        failed += 1
     try:
         for name, source in sources.items():
             try:
                 found = await source.search(query)
-            except SourceUnavailable as exc:
+            except (SourceUnavailable, HttpError) as exc:
                 failed += 1
                 print(f"[{name}] недоступна: {exc}")
                 continue

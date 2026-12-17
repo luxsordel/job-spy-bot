@@ -148,7 +148,7 @@ class LLMClient:
             except httpx.HTTPError as exc:
                 if attempt == last:
                     # у таймаутов str(exc) пустой — без имени класса в логе «network: »
-                    raise LLMError(f"network: {type(exc).__name__} {exc}".rstrip()) from exc
+                    raise LLMError(f"network: {type(exc).__name__}") from exc
             else:
                 if resp.status_code == 200:
                     try:

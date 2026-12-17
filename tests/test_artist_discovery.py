@@ -109,6 +109,7 @@ async def test_archive_menu_is_explicit_and_only_requested_card_is_sent(bot, db,
     onboarded_user(db, ADMIN)
     p = await make_pipeline(db, ADMIN, [older(1), older(2, 20)], bot)
     bot.on_older = p.send_older
+    bot.available_sources.append("workwithindies")
     user = db.get_user(ADMIN)
     await bot.show_search(user)
     assert any(b.get("callback_data") == "f:older" for b in buttons(tg))
@@ -178,3 +179,39 @@ def test_a_filter_batch_rolls_back_if_writing_a_later_row_fails(db):
     with pytest.raises(sqlite3.IntegrityError):
         db.record_filtered(1, [(older(1), "старая", 0), (older(2), "старая", 0)])
     assert db.stats(1) == {} and not db.conn.in_transaction
+
+
+async def test_manual_card_racing_ai_never_exceeds_free_daily_limit(db):
+    from jobspybot.ai.service import Analysis
+    from jobspybot.pipeline import CycleStats
+
+    notifier = FakeNotifier()
+    p = await make_pipeline(db, GUEST, [older(1)], notifier)
+    user = db.get_user(GUEST)
+    for n in range(10, 14):
+        db.record(GUEST, older(n), "sent")
+
+    class AI:
+        def is_ready(self, user):
+            return True
+
+        async def evaluate(self, user, vacancy):
+            assert await p.send_older(user)
+            return Analysis(score=99)
+
+    p.evaluator = AI()
+    await p.process_user(user, {("workwithindies", "2d animator"): [older(2, 1)]}, CycleStats())
+    assert len(notifier.sent) == 1 and db.sent_today(GUEST) == 5
+    assert not db.is_known(GUEST, older(2, 1))
+
+
+async def test_artist_free_only_shows_active_and_preserves_saved_directions(bot, tg, db):
+    onboarded_user(db, GUEST)
+    db.conn.execute("UPDATE users SET plan_until=NULL WHERE id=?", (GUEST,))
+    db.save_filters(GUEST, UserFilters(queries=["2d animator", "cartoon animator"]))
+    await bot.handle_update(callback(GUEST, "f:art"))
+    from tests.test_bot import shown
+
+    text = shown(tg)
+    assert "2 из 1" not in text and "1 из 1" in text
+    assert db.get_user(GUEST).filters.queries == ["2d animator", "cartoon animator"]

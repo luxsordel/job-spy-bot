@@ -50,6 +50,7 @@ def wire_ai(bot: Bot, ai: AIService) -> None:
     bot.on_profile_edit = ai.parse_profile_edit
     bot.on_followup = ai.followup
     ai.token_limit = bot.billing.ai_token_limit
+    ai.query_limit = lambda user: bot.billing.plan(user).max_queries
     # при нехватке общего бюджета ИИ остаток достаётся подписчикам
     ai.is_priority = lambda user: bot.billing.plan(user) is PRO
 

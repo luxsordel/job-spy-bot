@@ -135,3 +135,43 @@ async def test_two_bad_evaluations_stop_a_broken_cycle_and_cooldowns_expire(db, 
     db.defer_ai_retry(1, "a:1")
     now += timedelta(days=7)
     assert db.pending_ai_retries(1) == {"a:1"}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"score":1000,"pros":[',
+        '{"score":80,"by":"unknown"}',
+        '{"score":80,"best":1e3000}',
+        '{"score":"71oops","pros":[',
+    ],
+)
+def test_bad_scores_and_routing_fields_never_silently_change_meaning(bad):
+    from jobspybot.ai.service import evaluation_data
+
+    assert evaluation_data(bad) is None
+
+
+def test_compression_prioritizes_important_late_requirements():
+    from jobspybot.ai.compress import compress_description
+
+    text = (
+        "Build a wonderful game. " * 120
+        + "\nBenefits:\nRemote only from Poland.\nPortfolio with a walk cycle required."
+    )
+    result = compress_description(text, 300)
+    assert len(result) <= 300
+    assert "Remote only from Poland" in result and "walk cycle" in result
+
+
+async def test_profile_shape_validation_falls_back_before_accepting_ai_output(db):
+    user = candidate(db)
+    fake = FakeLLM()
+    router = LLMRouter(
+        [_route("first", lambda _: reply('{"skills":"python"}')), _route("second", fake)]
+    )
+    ai = AIService(db, router, AISettings())
+    db.add_resume(1, "R", "Python developer")
+    await ai.build_profile(user, db.get_resumes(1)[0])
+    assert db.get_resumes(1)[0].skills == ["python", "django", "postgresql"]
+    assert router.routes[0].unusable == 1 and router.routes[1].ok == 1

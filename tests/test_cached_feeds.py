@@ -123,3 +123,30 @@ async def test_rate_limit_after_partial_success_preserves_good_jobs(db, settings
     found = await pipeline._fetch_source("studio", {"python", "2d animator"}, CycleStats())
     assert found["2d animator"]
     assert pipeline.status["studio"].retry_at > datetime.now(UTC) + timedelta(hours=2)
+
+
+async def test_invalid_item_in_one_studio_does_not_break_other_studios(settings):
+    from jobspybot.sources.studios import Ashby
+
+    def handler(request):
+        item = {
+            "title": "Animator",
+            "id": "one",
+            "isListed": True,
+            "location": "Remote",
+            "jobUrl": "https://example.test/one",
+        }
+        if request.url.path.endswith("playson"):
+            item["location"] = {"bad": True}
+        return httpx.Response(200, json={"jobs": [item]})
+
+    src = Ashby(make_http(handler), settings)
+    src.boards = {name: src.boards[name] for name in ("playson", "voodoo")}
+    found = await src.feed()
+    assert len(found) == 1 and found[0].company == "Voodoo" and "playson" in src.partial_errors
+
+
+def test_gone_board_is_not_queried_by_default(settings):
+    from jobspybot.sources import build_sources
+
+    assert "jobs_ge" not in build_sources(make_http(lambda _: pytest.fail()), settings)

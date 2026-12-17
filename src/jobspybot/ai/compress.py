@@ -26,7 +26,8 @@ _RELEVANT_HEADING = re.compile(
 )
 _ALWAYS_KEEP = re.compile(
     r"релок|relocat|виз[аыу]|visa|гражданств|citizen|беларус|belarus|резидент|resident"
-    r"|удал[её]н|remote|work permit|разрешени[ея] на работу|\bb2b\b|\bип\b",
+    r"|удал[её]н|remote|work permit|разрешени[ея] на работу|\bb2b\b|\bип\b"
+    r"|портфолио|portfolio|шоурил|show ?reel|demo ?reel|frame.by.frame|toon ?boom|tv ?paint",
     re.IGNORECASE,
 )
 _NO_TEXT = re.compile(r"^[\W_]*$")
@@ -60,6 +61,12 @@ def compress_description(text: str, max_chars: int) -> str:
         seen.add(key)
         out.append(line)
 
+    if max_chars <= 0:
+        return ""
+    if sum(map(len, out)) + len(out) - 1 > max_chars:
+        # Требования к доступности и портфолио часто в конце. Длинное вступление
+        # не должно их вытеснять. Внутри каждой группы порядок строк сохраняется.
+        out.sort(key=lambda line: not _ALWAYS_KEEP.search(line))
     result: list[str] = []
     size = 0
     for line in out:

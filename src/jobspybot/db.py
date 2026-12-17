@@ -971,7 +971,7 @@ class Database:
         day = utcnow().date().isoformat()
         row = self.conn.execute(
             "SELECT COUNT(*) FROM deliveries WHERE user_id = ?"
-            " AND status IN ('sent', 'liked', 'disliked', 'queued') AND created_at >= ?",
+            " AND status IN ('sent', 'liked', 'disliked', 'queued', 'pending') AND created_at >= ?",
             (user_id, day),
         ).fetchone()
         return row[0]

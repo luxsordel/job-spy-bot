@@ -21,6 +21,9 @@ _GH = {
     "dynamitegames": "Dynamite Games",
     "riotgames": "Riot Games",
     "betsson": "Betsson Group",
+    "atomiccartoons": "Atomic Cartoons",
+    "sonypicturesanimation": "Sony Pictures Animation",
+    "spcareers": "Socialpoint",
 }
 _LEVER = {
     "easybrain": "Easybrain",
@@ -36,6 +39,7 @@ _ASHBY = {
     "PaveBank": "Pave Bank",
     "sensor-tower": "Sensor Tower",
     "elevenlabs": "ElevenLabs",
+    "biggergames": "Bigger Games",
 }
 _FORMATS = {"remote": "remote", "hybrid": "hybrid", "onsite": "office", "on-site": "office"}
 _REGION = re.compile(r"^remote\s*[-–—:,/(]?\s*|\s*[-–—:,/(]?\s*remote\)?$", re.I)
@@ -64,6 +68,8 @@ _PLACES = {
 
 
 def _location(job: Vacancy, location: str, workplace: str = "", country: str = "") -> None:
+    if not all(isinstance(value, str) for value in (location, workplace, country)):
+        raise ValueError("Неверный формат локации")
     job.location = clean_ws(location)
     mode = _FORMATS.get(workplace.lower())
     if not mode and re.search(r"\bremote\b", job.location, re.I):

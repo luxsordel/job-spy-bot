@@ -51,6 +51,7 @@ from jobspybot.resume_files import (
     title_from_filename,
 )
 from jobspybot.sources import REGISTRY, SOURCE_ORDER
+from jobspybot.sources.boards import BoardFeed
 from jobspybot.telegram import render as r
 from jobspybot.telegram.api import (
     DANGER,
@@ -1142,7 +1143,12 @@ class Bot:
             "Выбери работу, которую хочешь делать. Для 2D-анимации я также ищу "
             "художников-аниматоров, покадровую анимацию и перекладку. "
             "Если рисуешь планы сцен, добавь «Раскадровку».\n\n"
-            f"Выбрано направлений · {len(selected)} из {plan.max_queries}",
+            f"Активно направлений · {min(len(selected), plan.max_queries)} из {plan.max_queries}"
+            + (
+                "\nВ Free ищу по первому направлению. Остальные сохранены для Pro."
+                if len(selected) > plan.max_queries
+                else ""
+            ),
             markup,
         )
 
@@ -1181,7 +1187,12 @@ class Bot:
         )
         art = any(creative_roles(q) for q in user.filters.queries[: plan.max_queries])
         active = set(user.filters.sources or self.available_sources) & set(self.available_sources)
-        older = self.on_older and art and active and self.settings.max_vacancy_age_days < 45
+        older = (
+            self.on_older
+            and art
+            and self.settings.max_vacancy_age_days < 45
+            and any(issubclass(REGISTRY[name], BoardFeed) for name in active)
+        )
         await self.reply(
             user,
             text,

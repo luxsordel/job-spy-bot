@@ -22,6 +22,8 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 def public_link(value: str) -> bool:
     """Ссылки из внешней ленты попадают в Telegram как кликабельные адреса."""
+    if not isinstance(value, str) or not value.isprintable():
+        return False
     try:
         parts = urlsplit(value)
         return bool(
@@ -101,7 +103,15 @@ class BoardFeed(FeedSource):
                     delay = 86400 if exc.status in (404, 410) else 21600
                     self._excluded_until[board] = (time.monotonic() + delay, reason)
                 continue
-            except (httpx.TransportError, ValueError, TypeError, KeyError, ParseError) as exc:
+            except (
+                httpx.HTTPError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+                OverflowError,
+                ParseError,
+            ) as exc:
                 error = exc
                 self.partial_errors[board] = type(exc).__name__
                 continue

@@ -300,12 +300,13 @@ class Pipeline:
             and creative_match(wanted, creative_roles(v.title))
         }
         known = self.db.known_uids(user.id, pool.values(), reconsider=reconsider)
+        now = self.clock()
         for v in pool.values():
             if v.uid in waiting:
                 continue
             if v.uid in known:
                 continue
-            reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days, now=self.clock())
+            reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days, now=now)
             if reason:
                 rejected.append((v, reason, 0))
                 continue
@@ -403,6 +404,10 @@ class Pipeline:
         *,
         on_demand: bool = False,
     ) -> bool:
+        # Пока ожидали ИИ, человек мог получить последнюю карточку по кнопке.
+        # Между этой проверкой и записью pending/queued нет передачи управления.
+        if self.billing and self.billing.remaining_today(user) == 0:
+            return False
         if not on_demand and notify.hold(user.filters, self.clock()):
             # тихие часы или дайджест: отложить; оценка ИИ хранится в reason
             self.db.record(

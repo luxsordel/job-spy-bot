@@ -89,7 +89,13 @@ class Http:
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt == self._retries:
                     raise
-                log.info("%s %s: %r, повтор %d", method, url[:120], exc, attempt)
+                log.info(
+                    "%s %s: %s, повтор %d",
+                    method,
+                    urlsplit(url).hostname,
+                    type(exc).__name__,
+                    attempt,
+                )
             else:
                 if resp.status_code < 400:
                     return resp
@@ -102,7 +108,13 @@ class Http:
                     raise HttpError(resp.status_code, str(resp.url), retry_after=pause)
                 if resp.status_code not in RETRY_STATUSES or attempt == self._retries:
                     raise HttpError(resp.status_code, str(resp.url), resp.text)
-                log.info("%s %s: HTTP %d, повтор %d", method, url[:120], resp.status_code, attempt)
+                log.info(
+                    "%s %s: HTTP %d, повтор %d",
+                    method,
+                    urlsplit(url).hostname,
+                    resp.status_code,
+                    attempt,
+                )
             await asyncio.sleep(delay)
             delay *= 2
         raise AssertionError("unreachable")

@@ -196,8 +196,8 @@ class Analysis:
 
 
 _SALVAGE = {
-    "score": re.compile(r'"score"\s*:\s*"?(\d{1,3})'),
-    "best": re.compile(r'"best"\s*:\s*"?(\d{1,2})'),
+    "score": re.compile(r'"score"\s*:\s*"?(\d{1,3})"?(?=\s*[,}])'),
+    "best": re.compile(r'"best"\s*:\s*"?(\d{1,2})"?(?=\s*[,}])'),
     "by": re.compile(r'"by"\s*:\s*"(ok|risk|no)"'),
     "verdict": re.compile(r'"verdict"\s*:\s*"((?:[^"\\]|\\.)*)"'),
     "by_note": re.compile(r'"by_note"\s*:\s*"((?:[^"\\]|\\.)*)"'),
@@ -224,7 +224,34 @@ def evaluation_data(text: str) -> dict[str, Any] | None:
         return None
     if not 0 <= score <= 100:
         return None
+    if "by" in data and str(data["by"]).lower() not in ("ok", "risk", "no"):
+        return None
+    if "best" in data and str(data["best"]) not in ("1", "2", "3"):
+        return None
     return data
+
+
+def valid_profile(text: str) -> bool:
+    """Строка вместо списка навыков превращала «python» в шесть отдельных букв."""
+    try:
+        data = parse_json(text)
+    except LLMError:
+        return False
+    lists = (
+        "skills",
+        "education",
+        "languages",
+        "directions",
+        "work_formats",
+        "relocation_countries",
+    )
+    if not any(data.get(k) for k in ("summary", "headline", "skills", "directions")):
+        return False
+    return all(
+        data.get(k) is None
+        or (isinstance(data[k], list) and all(isinstance(v, str) for v in data[k]))
+        for k in lists
+    )
 
 
 def profiles_hash(resumes: list[Resume], context: str = "") -> str:
@@ -268,6 +295,7 @@ class AIService:
         self.describe: Describe | None = None
         #: дневной лимит токенов для пользователя (зависит от тарифа)
         self.token_limit: Callable[[User], int] = lambda _user: settings.daily_tokens_per_user
+        self.query_limit: Callable[[User], int] = lambda _user: 10
         #: оповещение админу (ключ для дедупликации, текст) — подключается в app.py
         self.on_alert: Callable[[str, str], Any] | None = None
         #: кому отдаётся резерв общего бюджета (Pro) — подключается в app.py
@@ -435,6 +463,7 @@ class AIService:
                     what="разбор резюме",
                     max_tokens=1000,
                     json_mode=True,
+                    validate=valid_profile,
                 )
             )
         except LLMError as exc:
@@ -473,7 +502,7 @@ class AIService:
         resumes = self.shortlist(self.candidate_profiles(user), vacancy)
         context = self.db.get_profile(user.id).context_line()
         if user.filters.queries:
-            context += "; ищет: " + ", ".join(user.filters.queries[:10])
+            context += "; ищет: " + ", ".join(user.filters.queries[: self.query_limit(user)])
         reactions = feedback.context(
             self.db.reaction_titles(user.id, "liked", feedback.CONTEXT_TITLES),
             self.db.reaction_titles(user.id, "disliked", feedback.CONTEXT_TITLES),
