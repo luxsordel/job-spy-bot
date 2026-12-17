@@ -10,6 +10,54 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+_PLACES = {
+    "australia": "AU",
+    "brazil": "BR",
+    "china": "CN",
+    "finland": "FI",
+    "india": "IN",
+    "ireland": "IE",
+    "israel": "IL",
+    "italy": "IT",
+    "japan": "JP",
+    "malta": "MT",
+    "mexico": "MX",
+    "portugal": "PT",
+    "romania": "RO",
+    "serbia": "RS",
+    "singapore": "SG",
+    "south korea": "KR",
+    "sweden": "SE",
+    "ukraine": "UA",
+    "vietnam": "VN",
+    "poland": "PL",
+    "warsaw": "PL",
+    "belarus": "BY",
+    "minsk": "BY",
+    "tbilisi": "GE",
+    "georgia": "GE",
+    "kazakhstan": "KZ",
+    "almaty": "KZ",
+    "russia": "RU",
+    "cyprus": "CY",
+    "malaysia": "MY",
+    "united states": "US",
+    "united kingdom": "GB",
+    "germany": "DE",
+    "turkey": "TR",
+    "spain": "ES",
+    "france": "FR",
+    "netherlands": "NL",
+    "canada": "CA",
+    "indonesia": "ID",
+}
+
+
+def place_code(location: str) -> str:
+    """Код страны из известного названия страны или города в конце локации."""
+    return _PLACES.get(location.rsplit(",", 1)[-1].strip().lower(), "")
+
+
 #: «работаем откуда угодно»
 WORLDWIDE = frozenset(
     {

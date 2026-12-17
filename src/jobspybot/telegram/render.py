@@ -10,11 +10,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from html import escape
 
 from jobspybot.billing import FREE, PRO, Plan
-from jobspybot.creative import SPECIALTIES, creative_roles
+from jobspybot.creative import SPECIALTIES, creative_roles, matching_title
 from jobspybot.filters import COUNTRIES, LEVEL_TITLES, UserFilters
 from jobspybot.market import Range, country_title
 from jobspybot.models import Level, Vacancy
@@ -156,11 +157,71 @@ def vacancy_card(v: Vacancy, extra: str = "") -> str:
         lines.append(escape(v.address))
     if v.skills:
         lines.append(escape(" · ".join(v.skills[:8])))
-    source = REGISTRY[v.source].title if v.source in REGISTRY else v.source
+    adapter = REGISTRY.get(v.source)
+    source = escape(adapter.title if adapter else v.source)
+    if adapter and adapter.attribution_url:
+        source = f'<a href="{escape(adapter.attribution_url, quote=True)}">{source}</a>'
     date = v.published_at.strftime("%d.%m") if v.published_at else ""
-    lines.append(f"<i>{escape(source)}{' · ' + date if date else ''}</i>")
+    lines.append(f"<i>{source}{' · ' + date if date else ''}</i>")
     if extra:
         lines += ["", extra]
+    return "\n".join(lines)
+
+
+_PORTFOLIO = {
+    "story": "Дай ссылку на раскадровку целой сцены. Покажи, как меняются планы, "
+    "куда движется персонаж и как читается действие без диалогов.",
+    "motion": "Подбери короткий моушн-шоурил. Покажи один переход в контексте ролика "
+    "и уточни, что делал сам — графику, анимацию или композитинг.",
+    "anim2": "Начни шоурил с движения персонажа. Добавь таймкоды двух сцен и подпиши, "
+    "где ты делал ключевые позы, промежуточные кадры или чистовую анимацию.",
+    "anim3": "В шоурил добавь механику тела и актёрскую сцену. Подпиши, "
+    "чья модель и риг и за какую часть движения ты отвечал.",
+    "animation": "Дай ссылку на шоурил с таймкодами движения и актёрской сцены. "
+    "Укажи свою роль и технику в каждом фрагменте.",
+    "concept": "Покажи один концепт от силуэтов и вариантов до финального листа. "
+    "Добавь задачу, ограничения и поясни выбор дизайна.",
+    "art3": "Покажи готовый объект с нескольких сторон. Приложи сетку, текстуры "
+    "и кадр из движка, если работа предназначена для игры.",
+    "illustr": "Подбери несколько иллюстраций в близкой стилистике. "
+    "Покажи эскиз и финал одной работы, укажи задачу и свою роль.",
+    "art2": "Собери несколько работ под стиль проекта. Покажи путь от эскиза до финала "
+    "и один пример того, как рисунок выглядит в игре или интерфейсе.",
+    "artist": "Выбери несколько близких по стилю работ. Начни с самой подходящей, "
+    "подпиши задачу, технику и свою роль.",
+}
+
+
+def portfolio_guide(v: Vacancy) -> str:
+    """Локальная подсказка. Текст объявления не вставляем в ответ."""
+    roles = creative_roles(matching_title(v))
+    hint = next((tip for role, tip in _PORTFOLIO.items() if role in roles), "")
+    if not hint:
+        return ""
+    text = " ".join((v.title, v.description or v.snippet, *v.skills)).casefold()
+    lines = [f"<b>Что приложить · {escape(v.title[:100])}</b>", "", hint]
+    if roles & {"anim2", "animation", "anim3"}:
+        if re.search(r"\bwalk[- ]?cycles?\b|цикл\w* ходьб", text):
+            lines.append("Поставь цикл ходьбы в начало. Покажи два повтора, чтобы был виден стык.")
+        if re.search(r"toon\s*boom|tv\s*paint|покадров|frame.by.frame|hand.drawn", text):
+            lines.append(
+                "Подпиши технику и программу под примером работы. Укажи только те, "
+                "которые действительно использовал."
+            )
+    if re.search(r"\bno (?:generative )?ai\b|без (?:применения )?ии\b|ии запрещ", text):
+        lines.append("Проверь ограничение на ИИ в оригинале. Описывай свой процесс точно.")
+    if re.search(r"\b(?:rate|quote|pricing|buyout|turnaround)\b|выкуп прав|ставк[уа]", text):
+        lines.append(
+            "Сверь условия оплаты. Если просят цену, укажи валюту, объём, срок "
+            "и входит ли передача прав."
+        )
+    lines.extend(
+        [
+            "",
+            "<i>Совет по роли. Сверь требования студии и проверь доступ "
+            "к ссылке без входа в аккаунт.</i>",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -440,6 +501,7 @@ HELP = f"""<b>{BRAND}</b> — личный агент по поиску рабо
 • Пришли PDF — сам заполню профиль и настрою поиск
 • Для художников в направлениях есть «Анимация и иллюстрация»
 • В разделе «Поиск» для этих направлений можно посмотреть вакансии за 45 дней
+• «Что приложить» под творческой вакансией подскажет, какие работы показать студии
 • Можно несколько резюме под разные роли — выберу лучшее под каждую вакансию
 • Можно просто написать: <i>хочу только удалёнку от 1500$</i>
 • 👎 под вакансией — скрыть, «+ В отклики» — записать в трекер откликов

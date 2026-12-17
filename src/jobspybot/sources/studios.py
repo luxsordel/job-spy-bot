@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 
 import httpx
 
+from jobspybot.geo import place_code
 from jobspybot.models import Vacancy
 from jobspybot.sources.base import register
 from jobspybot.sources.boards import BoardFeed, public_link
@@ -43,28 +44,6 @@ _ASHBY = {
 }
 _FORMATS = {"remote": "remote", "hybrid": "hybrid", "onsite": "office", "on-site": "office"}
 _REGION = re.compile(r"^remote\s*[-–—:,/(]?\s*|\s*[-–—:,/(]?\s*remote\)?$", re.I)
-_PLACES = {
-    "poland": "PL",
-    "warsaw": "PL",
-    "belarus": "BY",
-    "minsk": "BY",
-    "tbilisi": "GE",
-    "georgia": "GE",
-    "kazakhstan": "KZ",
-    "almaty": "KZ",
-    "russia": "RU",
-    "cyprus": "CY",
-    "malaysia": "MY",
-    "united states": "US",
-    "united kingdom": "GB",
-    "germany": "DE",
-    "turkey": "TR",
-    "spain": "ES",
-    "france": "FR",
-    "netherlands": "NL",
-    "canada": "CA",
-    "indonesia": "ID",
-}
 
 
 def _location(job: Vacancy, location: str, workplace: str = "", country: str = "") -> None:
@@ -85,7 +64,7 @@ def _location(job: Vacancy, location: str, workplace: str = "", country: str = "
     elif mode == "remote":
         job.country = "REMOTE"
     else:
-        job.country = _PLACES.get(region.rsplit(",", 1)[-1].strip().lower(), "")
+        job.country = place_code(region)
 
 
 class EmployerBoard(BoardFeed):

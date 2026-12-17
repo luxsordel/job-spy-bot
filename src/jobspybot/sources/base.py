@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from typing import ClassVar
 
 from jobspybot.config import Settings
-from jobspybot.creative import creative_match, creative_roles, preset_roles
+from jobspybot.creative import creative_match, creative_roles, matching_title, preset_roles
 from jobspybot.http import Http
 from jobspybot.models import Vacancy
 
@@ -29,6 +29,8 @@ class Source(ABC):
     name: ClassVar[str]
     #: Человекочитаемое название
     title: ClassVar[str]
+    #: Ссылка для указания источника данных в карточке. Только из кода адаптера.
+    attribution_url: ClassVar[str] = ""
     #: Страны, которые покрывает площадка (ISO alpha-2)
     countries: ClassVar[frozenset[str]]
     #: Сколько вакансий запрашивать за один поиск
@@ -145,7 +147,7 @@ class FeedSource(Source):
         words = query_words(query) if not wanted else []
         for v in await self.feed():
             matches = (
-                creative_match(wanted, creative_roles(v.title))
+                creative_match(wanted, creative_roles(matching_title(v)))
                 if wanted
                 else _matches_words(words, self.haystack(v))
             )

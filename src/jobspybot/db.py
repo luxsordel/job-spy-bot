@@ -664,11 +664,15 @@ class Database:
         ).fetchone()
         return row[0] if row else None
 
-    def delivery_vacancy(self, user_id: int, delivery_id: int) -> Vacancy | None:
+    def delivery_vacancy(
+        self, user_id: int, delivery_id: int, *, shown_only: bool = False
+    ) -> Vacancy | None:
         row = self.conn.execute(
-            "SELECT vacancy_uid FROM deliveries WHERE user_id = ? AND rowid = ?",
+            "SELECT vacancy_uid, status FROM deliveries WHERE user_id = ? AND rowid = ?",
             (user_id, delivery_id),
         ).fetchone()
+        if shown_only and row and row["status"] not in ("sent", "liked", "disliked"):
+            return None
         return self.get_vacancy(row[0]) if row else None
 
     def queued(self, user_id: int) -> list[tuple[int, Vacancy, str, int | None]]:

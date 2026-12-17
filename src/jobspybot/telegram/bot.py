@@ -387,10 +387,13 @@ class Bot:
         ]
         row.append(button("👍", data=f"like:{delivery_id}"))
         row.append(button("👎", data=f"nope:{delivery_id}"))
+        actions = [button("+ В отклики", data=f"ap:{delivery_id}")]
+        if creative_roles(vacancy.title):
+            actions.append(button("Что приложить", data=f"portfolio:{delivery_id}"))
         await self.api.send_message(
             user.id,
             r.vacancy_card(vacancy, extra),
-            reply_markup=inline_keyboard(row, [button("+ В отклики", data=f"ap:{delivery_id}")]),
+            reply_markup=inline_keyboard(row, actions),
         )
 
     async def ai_limit_reached(self, user: User) -> None:
@@ -1672,7 +1675,35 @@ class Bot:
 
     def _manual_sources(self, f: UserFilters) -> dict[str, Any]:
         rows = []
-        if any(creative_roles(q) for q in f.queries):
+        roles = {role for query in f.queries for role in creative_roles(query)}
+        if roles:
+            categories = {
+                "anim2": ("2D-анимация", "2d-animator"),
+                "anim3": ("3D-анимация", "3d-animator"),
+                "story": ("Раскадровка", "storyboard-artist"),
+                "illustr": ("Иллюстрация", "illustrator"),
+            }
+            category = next((c for key, c in categories.items() if key in roles), None)
+            label, link = "AnimatedJobs", "https://animatedjobs.com/"
+            if category:
+                label, slug = category
+                link += f"category/{slug}"
+            rows.append(
+                [
+                    button(label, url=link),
+                    button("Animationclub", url="https://animationclub.school/jobs/"),
+                ]
+            )
+            other = [button("Remote Game Jobs", url="https://remotegamejobs.com/")]
+            if roles & {"anim2", "anim3", "animation"}:
+                other.append(
+                    button(
+                        "ConnectVFX", url="https://www.connectvfx.app/jobs/animator-jobs-worldwide"
+                    )
+                )
+            else:
+                other.append(button("Illustration Jobs", url="https://illustration-jobs.com/"))
+            rows.append(other)
             rows.append(
                 [
                     button(
@@ -2113,6 +2144,7 @@ class Bot:
             "nt": self._cb_notify,
             "back": self._cb_comeback,
             "ap": self._cb_applied,
+            "portfolio": self._cb_portfolio,
             "apc": self._cb_app_card,
             "aps": self._cb_app_status,
             "apl": self._cb_app_list,
@@ -2125,6 +2157,19 @@ class Bot:
             await self.extra_buttons[prefix][1](user, cb, value)
             return
         await self.api.answer_callback(cb["id"])
+
+    async def _cb_portfolio(self, user: User, cb: dict, value: str, msg: dict) -> None:
+        vacancy = (
+            self.db.delivery_vacancy(user.id, int(value), shown_only=True)
+            if re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) < 2**63
+            else None
+        )
+        tip = r.portfolio_guide(vacancy) if vacancy else ""
+        if not tip:
+            await self.api.answer_callback(cb["id"], "Подсказка для этой вакансии недоступна")
+            return
+        await self.api.answer_callback(cb["id"])
+        await self.reply(user, tip)
 
     async def _cb_nope(self, user: User, cb: dict, value: str, msg: dict) -> None:
         if value.isascii() and value.isdigit():
@@ -2600,8 +2645,8 @@ class Bot:
         elif action == "channels":
             await self.edit(
                 msg,
-                "<b>Открыть вручную</b>\nЭти ссылки не включают рассылку. "
-                "Бот не читает каналы и не отправляет их публикации в ИИ.",
+                "<b>Открыть вручную</b>\nЗдесь можно самому посмотреть объявления. "
+                "Бот не собирает публикации по этим ссылкам и не отправляет их в ИИ.",
                 self._manual_sources(f),
             )
         elif action == "older" and self.on_older:
