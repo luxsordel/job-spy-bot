@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "job-spy-bot"
-version = "1.0.0"
+version = "1.1.0"
 description = "Telegram-бот для мониторинга вакансий в BY / RU / KZ / GE / PL с ИИ-анализом"
 readme = "README.md"
 requires-python = ">=3.11"
