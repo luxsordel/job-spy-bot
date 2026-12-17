@@ -26,7 +26,14 @@ from html import escape
 from typing import Any
 
 from jobspybot import feedback
-from jobspybot.ai.client import LLMError, LLMRouter, parse_json
+from jobspybot.ai.client import (
+    BudgetExhausted,
+    LLMClient,
+    LLMError,
+    LLMRouter,
+    UnusableReply,
+    parse_json,
+)
 from jobspybot.ai.compress import compress_description
 from jobspybot.config import AISettings
 from jobspybot.db import Application, Database, Resume, User, utcnow
@@ -195,6 +202,23 @@ def salvage_json(text: str) -> dict[str, Any] | None:
     return found if "score" in found else None
 
 
+def evaluation_data(text: str) -> dict[str, Any] | None:
+    """Не кэшируем ошибку как нулевой балл. Сохраняем поддержку обрезанного JSON."""
+    try:
+        data = parse_json(text)
+    except LLMError:
+        data = salvage_json(text)
+    if not data or isinstance(data.get("score"), bool):
+        return None
+    try:
+        score = float(data["score"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not 0 <= score <= 100:
+        return None
+    return data
+
+
 def profiles_hash(resumes: list[Resume], context: str = "") -> str:
     raw = context + "\n" + "\n".join(f"{r.id}:{r.profile}" for r in resumes)
     return hashlib.sha1(raw.encode()).hexdigest()[:12]
@@ -229,7 +253,7 @@ Describe = Callable[[Vacancy], Awaitable[str]]
 
 
 class AIService:
-    def __init__(self, db: Database, llm: LLMRouter, settings: AISettings) -> None:
+    def __init__(self, db: Database, llm: LLMRouter | LLMClient, settings: AISettings) -> None:
         self.db = db
         self.llm = llm
         self.settings = settings
@@ -268,6 +292,20 @@ class AIService:
             return False
         return True
 
+    def _can_pay(self) -> bool:
+        limit = self.settings.daily_paid_tokens
+        if not limit:
+            return True
+        spent = self.db.paid_tokens_today()
+        if spent < limit:
+            return True
+        if self.on_alert:
+            self.on_alert(
+                f"ai-paid:{utcnow().date().isoformat()}",
+                f"Платные модели на паузе до 00:00 UTC. Израсходовано {spent} из {limit} токенов.",
+            )
+        return False
+
     def _budget_alert(self, what: str, spent: int, total: int) -> None:
         if self.on_alert:
             # ключ с датой — не чаще раза в день на каждый порог
@@ -292,14 +330,21 @@ class AIService:
     ) -> str:
         started = time.monotonic()
         try:
-            reply = await self.llm.chat(system, prompt, **kw)
+            if isinstance(self.llm, LLMRouter):
+                kw["can_spend"] = lambda: self.has_budget(user)
+                kw["can_pay"] = self._can_pay
+                kw["charge_paid"] = self.db.add_paid_tokens
+            reply = await self.llm.chat(
+                system, prompt, charge=lambda n: self.db.add_tokens(user.id, n), **kw
+            )
+        except BudgetExhausted:
+            raise
         except LLMError as exc:
             if str(exc).startswith(("no JSON", "bad JSON", "JSON is not")):
                 raise
             self._provider_failed(exc)
             raise
         self._failures = 0
-        self.db.add_tokens(user.id, reply.tokens)
         log.info(
             "ИИ %s (%s) для %s: %d токенов за %.1f с, у него за сегодня %s из %s",
             what,
@@ -432,38 +477,37 @@ class AIService:
         if cached:
             log.info("ИИ оценка «%s» для %s: из кэша", vacancy.title[:60], user.id)
             return Analysis(**json.loads(cached))
-        if not self.has_budget(user):
+        if self.db.ai_retry_pending(user.id, vacancy.uid) or not self.has_budget(user):
             return None
         description = await self._description(vacancy)
-        data: dict[str, Any] | None = None
-        # вторая попытка — только если провайдер вернул обрывок без балла
-        for attempt in (1, 2):
+        # В цепочке проверяем формат ДО выбора провайдера. У одиночного клиента
+        # остаётся одна повторная попытка для обрезанного непустого JSON.
+        routed = isinstance(self.llm, LLMRouter)
+        for attempt in range(1 if routed else 2):
             try:
                 text = await self._ask(
                     user,
                     f"{EVAL_SYSTEM}\nКандидат: {context}\n\nРезюме кандидата:\n"
                     + profiles_block(resumes),
                     vacancy_prompt(vacancy, description),
-                    what=f"оценка «{vacancy.title[:60]}»",
-                    # с запасом: оплачиваются только реально сгенерированные токены,
-                    # а обрезанный посередине JSON — это выброшенный запрос
+                    what="оценка вакансии",
                     max_tokens=450,
                     json_mode=True,
+                    validate=lambda text: evaluation_data(text) is not None,
                 )
-            except LLMError as exc:
-                log.warning("evaluate %s for %s failed: %s", vacancy.uid, user.id, exc)
+            except UnusableReply as exc:
+                if not routed and attempt == 0 and self.has_budget(user):
+                    continue
+                self.db.defer_ai_retry(user.id, vacancy.uid)
+                log.warning("Оценка отложена: %s", exc)
                 return None
-            try:
-                data = parse_json(text)
-            except LLMError:
-                data = salvage_json(text)
-            if data is not None:
-                break
-            log.info(
-                "evaluate %s: unusable reply (attempt %d): %r", vacancy.uid, attempt, text[:80]
-            )
-        if data is None:
-            return None
+            except LLMError as exc:
+                log.warning("Оценка недоступна: %s", exc)
+                return None
+            break
+        data = evaluation_data(text)
+        assert data is not None  # проверено в LLMClient до выбора ответа
+        self.db.clear_ai_retry(user.id, vacancy.uid)
         analysis = Analysis.from_data(data)
         best = resumes[analysis.best - 1] if 1 <= analysis.best <= len(resumes) else resumes[0]
         analysis.resume_id = best.id or None

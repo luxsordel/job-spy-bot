@@ -18,6 +18,7 @@ from jobspybot.billing import Billing
 from jobspybot.config import Settings
 from jobspybot.db import Database, User
 from jobspybot.filters import check, local_score
+from jobspybot.http import HttpError
 from jobspybot.models import Vacancy
 from jobspybot.relevance import Fit, mismatch_reason, role_fit, user_families
 from jobspybot.sources import Source, SourceUnavailable
@@ -73,6 +74,7 @@ class SourceStatus:
     found_at: datetime | None = None  # когда последний раз нашлась хоть одна вакансия
     error: str = ""
     error_at: datetime | None = None
+    retry_at: datetime | None = None
 
 
 Alert = Callable[[str, str, float | None], object]
@@ -94,8 +96,14 @@ class Pipeline:
         self.settings = settings
         self.evaluator = evaluator
         self.billing = billing
-        self._backoff: dict[str, float] = {}
         self.status: dict[str, SourceStatus] = {name: SourceStatus() for name in sources}
+        for name, status in self.status.items():
+            raw = self.db.get_meta(f"retry:{name}")
+            if raw:
+                with contextlib.suppress(ValueError):
+                    retry_at = datetime.fromisoformat(raw)
+                    if retry_at.tzinfo and retry_at > datetime.now(UTC):
+                        status.retry_at = retry_at
         self.cycle_started: datetime | None = None  # не None, пока идёт цикл
         self.started_at = datetime.now(UTC)
         #: оповещение админу: (ключ, текст, пауза между повторами в секундах)
@@ -141,12 +149,12 @@ class Pipeline:
     async def _fetch_source(
         self, name: str, queries: set[str], stats: CycleStats
     ) -> dict[str, list[Vacancy]]:
-        pause = self._backoff.get(name, 0) - time.monotonic()
-        if pause > 0:
-            src_log.info("%s: пропуск, пауза после ошибки ещё %d мин", name, pause // 60 + 1)
-            return {}
         source = self.sources[name]
         status = self.status.setdefault(name, SourceStatus())
+        if status.retry_at and self.clock() < status.retry_at:
+            src_log.info("%s: пауза до %s", name, status.retry_at)
+            return {}
+        delay = 0.0
         result: dict[str, list[Vacancy]] = {}
         for query in sorted(queries):
             started = time.monotonic()
@@ -159,23 +167,37 @@ class Pipeline:
                     len(result[query]),
                     time.monotonic() - started,
                 )
-            except SourceUnavailable as exc:
-                log.warning("%s unavailable: %s", name, exc)
-                stats.errors[name] = str(exc)
-                self._backoff[name] = time.monotonic() + UNAVAILABLE_BACKOFF
-                break
             except Exception as exc:
-                log.warning("%s search %r failed: %r", name, query, exc)
-                stats.errors[name] = repr(exc)
-                self._backoff[name] = time.monotonic() + ERROR_BACKOFF
+                cause = exc.__cause__ if isinstance(exc, SourceUnavailable) else exc
+                delay = UNAVAILABLE_BACKOFF if isinstance(exc, SourceUnavailable) else ERROR_BACKOFF
+                if isinstance(cause, HttpError):
+                    if cause.status == 410:
+                        delay = 24 * 3600
+                    elif cause.status in (401, 403):
+                        delay = UNAVAILABLE_BACKOFF
+                    delay = max(delay, cause.retry_after)
+                detail = (
+                    str(exc)
+                    if isinstance(exc, (SourceUnavailable, HttpError))
+                    else type(exc).__name__
+                )
+                log.warning("%s: %s, пауза %.0f с", name, detail, delay)
+                stats.errors[name] = detail
                 break
-        now = datetime.now(UTC)
+        now = self.clock()
+        if delay or status.retry_at:
+            status.retry_at = now + timedelta(seconds=delay) if delay else None
+            self.db.set_meta(
+                f"retry:{name}", status.retry_at.isoformat() if status.retry_at else ""
+            )
         status.checked_at = now
         status.last_count = sum(len(v) for v in result.values())
         if status.last_count:
             status.found_at = now
         if name in stats.errors:
             status.error, status.error_at = stats.errors[name][:300], now
+        else:
+            status.error, status.error_at = "", None
         return result
 
     def check_silence(self, names: list[str], now: datetime | None = None) -> list[str]:
@@ -251,7 +273,10 @@ class Pipeline:
         wanted = self.wanted_roles(user)
         passed: list[tuple[int, Vacancy, Fit]] = []
         seen_fp: set[str] = set()
+        waiting = self.db.pending_ai_retries(user.id) if self.evaluator else set()
         for v in pool.values():
+            if v.uid in waiting:
+                continue
             if v.fingerprint in seen_fp or self.db.is_known(user.id, v):
                 continue
             seen_fp.add(v.fingerprint)
@@ -327,6 +352,7 @@ class Pipeline:
         if use_ai:
             # дорогой этап — только лучшие по локальному баллу, остальные подождут
             candidates = candidates[: self.settings.ai.max_per_cycle]
+        invalid_in_row = 0
         for i, (score, vacancy, _fit) in enumerate(candidates):
             extra = ""
             ai_score: int | None = None
@@ -334,13 +360,18 @@ class Pipeline:
                 assert self.evaluator is not None
                 analysis = await self.evaluator.evaluate(user, vacancy)
                 if analysis is None:
-                    # ИИ не смог оценить (кончился лимит, сбой провайдера). Без оценки не шлём
-                    # ничего — даже «подходящее по названию»: по одному названию приходило
-                    # совсем не то. Вакансии не записаны и дождутся, когда ИИ снова заработает;
-                    # остальных в этом цикле не трогаем — сбой у них был бы тот же.
+                    # Одна неразобранная вакансия не должна задерживать соседние.
+                    # При повторном сбое подряд, исчерпании бюджета или общем
+                    # отказе цепочки останавливаемся, сохраняя остаток на потом.
+                    if self.db.ai_retry_pending(user.id, vacancy.uid):
+                        invalid_in_row += 1
+                        if invalid_in_row < 2:
+                            stats.ai_deferred += 1
+                            continue
                     stats.ai_deferred += len(candidates) - i
                     await self._ai_unavailable(user)
                     break
+                invalid_in_row = 0
                 if analysis is not None:
                     stats.ai_calls += 1
                     if analysis.score < user.filters.ai_threshold or analysis.by == "no":

@@ -88,6 +88,15 @@ CREATE TABLE IF NOT EXISTS ai_cache (
     PRIMARY KEY (vacancy_uid, profile_hash)
 );
 
+-- Пауза только для неразобранной пары пользователь/вакансия, переживает рестарт.
+CREATE TABLE IF NOT EXISTS ai_retries (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    vacancy_uid TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    retry_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, vacancy_uid)
+);
+
 CREATE TABLE IF NOT EXISTS ai_usage (
     user_id  INTEGER NOT NULL,
     day      TEXT NOT NULL,
@@ -336,6 +345,7 @@ class Database:
     def purge_old(self, days: int = 30) -> int:
         cutoff = (utcnow() - timedelta(days=days)).isoformat()
         self.conn.execute("DELETE FROM ai_cache WHERE created_at < ?", (cutoff,))
+        self.conn.execute("DELETE FROM ai_retries WHERE retry_at < ?", (cutoff,))
         self.conn.execute("DELETE FROM ai_usage WHERE day < ?", (cutoff[:10],))
         self.conn.execute("DELETE FROM counters WHERE day < ?", (cutoff[:10],))
         self.conn.execute("DELETE FROM deliveries WHERE created_at < ?", (cutoff,))
@@ -480,6 +490,7 @@ class Database:
                 "deliveries",
                 "applications",
                 "ai_usage",
+                "ai_retries",
                 "counters",
             ):
                 self.conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
@@ -703,12 +714,58 @@ class Database:
             (vacancy_uid, profile_hash, result, utcnow().isoformat()),
         )
 
+    def defer_ai_retry(self, user_id: int, uid: str) -> None:
+        row = self.conn.execute(
+            "SELECT attempts FROM ai_retries WHERE user_id=? AND vacancy_uid=?", (user_id, uid)
+        ).fetchone()
+        attempts = 1 + (row[0] if row else 0)
+        # Три цикла с ошибкой за срок жизни вакансии. После них повтор возможен
+        # только если объявление появится заново после срока хранения истории.
+        delay = (timedelta(hours=2), timedelta(hours=12), timedelta(days=30))[min(attempts, 3) - 1]
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ai_retries VALUES (?, ?, ?, ?)",
+            (user_id, uid, attempts, (utcnow() + delay).isoformat()),
+        )
+
+    def ai_retry_pending(self, user_id: int, uid: str) -> bool:
+        return bool(
+            self.conn.execute(
+                "SELECT 1 FROM ai_retries WHERE user_id=? AND vacancy_uid=? AND retry_at>?",
+                (user_id, uid, utcnow().isoformat()),
+            ).fetchone()
+        )
+
+    def pending_ai_retries(self, user_id: int) -> set[str]:
+        return {
+            r[0]
+            for r in self.conn.execute(
+                "SELECT vacancy_uid FROM ai_retries WHERE user_id=? AND retry_at>?",
+                (user_id, utcnow().isoformat()),
+            )
+        }
+
+    def clear_ai_retry(self, user_id: int, uid: str) -> None:
+        self.conn.execute(
+            "DELETE FROM ai_retries WHERE user_id=? AND vacancy_uid=?", (user_id, uid)
+        )
+
     def add_tokens(self, user_id: int, tokens: int) -> None:
         self.conn.execute(
             "INSERT INTO ai_usage(user_id, day, tokens) VALUES (?, ?, ?)"
             " ON CONFLICT(user_id, day) DO UPDATE SET tokens = tokens + excluded.tokens",
             (user_id, utcnow().date().isoformat(), tokens),
         )
+
+    def add_paid_tokens(self, tokens: int) -> None:
+        # Нулевой id зарезервирован для общей статистики без привязки к профилю.
+        self.conn.execute(
+            "INSERT INTO counters(user_id, day, key, n) VALUES (0, ?, 'paid_tokens', ?)"
+            " ON CONFLICT(user_id, day, key) DO UPDATE SET n = n + excluded.n",
+            (utcnow().date().isoformat(), tokens),
+        )
+
+    def paid_tokens_today(self) -> int:
+        return self.count_today(0, "paid_tokens")
 
     def tokens_today(self, user_id: int) -> int:
         row = self.conn.execute(
@@ -829,7 +886,10 @@ class Database:
         q = self.conn.execute
         return {
             "users": q("SELECT COUNT(*) FROM users WHERE allowed = 1").fetchone()[0],
-            "active_week": q(
+            "active_week": q("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (week,)).fetchone()[
+                0
+            ],
+            "searched_week": q(
                 "SELECT COUNT(DISTINCT user_id) FROM deliveries WHERE created_at >= ?", (week,)
             ).fetchone()[0],
             "pro": q(

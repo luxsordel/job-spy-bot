@@ -175,6 +175,7 @@ def effective_values(s: Settings) -> dict[str, str]:
         "AI_MAX_DESCRIPTION_CHARS": ai.max_description_chars,
         "AI_MAX_PER_CYCLE": ai.max_per_cycle,
         "AI_DAILY_TOKENS_TOTAL": ai.daily_tokens_total,
+        "AI_DAILY_PAID_TOKENS": ai.daily_paid_tokens,
         "AI_PRO_RESERVE_PCT": ai.pro_reserve_pct,
         "AI_FALLBACK_MODEL": ai.fallback_model,
         "AI_FREE_ORDER": DEFAULT_FREE_ORDER,
@@ -601,13 +602,15 @@ class AdminWeb:
         cards = "".join(
             [
                 card("Пользователи с доступом", _num(s["users"])),
-                card("Активны за неделю", _num(s["active_week"])),
+                card("Взаимодействовали за 7 дней", _num(s["active_week"])),
+                card("С результатами отбора за 7 дней", _num(s["searched_week"])),
                 card("На Pro", _num(s["pro"])),
                 card("Платят", _num(s["paying"])),
                 card("Автопродление", _num(s["subscriptions"])),
                 card("Звёзды за месяц", f"{_num(s['stars_month'])} ⭐"),
                 card("Звёзды всего", f"{_num(s['stars_total'])} ⭐"),
                 card("ИИ-токены сегодня", self._ai_today(today)),
+                card("Из них платные", _num(self.db.paid_tokens_today())),
                 card("ИИ-токены за месяц", _num(self.db.tokens_since(month))),
             ]
         )
@@ -636,13 +639,37 @@ class AdminWeb:
         )
 
         body = f'<div class="grid">{cards}</div><h2>Воронка</h2>{funnel_html}'
+        if self.llm:
+            body += "<h2>ИИ с момента запуска</h2>" + table(
+                [
+                    "Провайдер",
+                    "Принято",
+                    "Ошибок",
+                    "Из них непригодных",
+                    "Токенов впустую",
+                    "Всего токенов",
+                    "Пауза",
+                ],
+                [
+                    (
+                        escape(r["name"]),
+                        _num(r["ok"]),
+                        _num(r["failed"]),
+                        _num(r["unusable"]),
+                        _num(r["unusable_tokens"]),
+                        _num(r["tokens"]),
+                        f"{r['resting_s']} с" if r["resting_s"] else "—",
+                    )
+                    for r in self.llm.status()
+                ],
+            )
         body += "<h2>Площадки</h2>" + self._sources_table()
         if self.pipeline and self.pipeline.last_cycle:
             c = self.pipeline.last_cycle
             body += (
                 f'<p class="muted">Последний цикл {fmt_dt(self.pipeline.last_cycle_at)} UTC: '
                 f"найдено {c.fetched}, новых {c.new}, отсеяно {c.filtered}, ИИ {c.ai_calls} "
-                f"(отклонено {c.ai_rejected}), отправлено {c.sent}</p>"
+                f"(отклонено {c.ai_rejected}, отложено {c.ai_deferred}), отправлено {c.sent}</p>"
             )
         body += "<h2>Ошибки и оповещения</h2>" + self._alerts_table()
         cfg, guard = self.settings.billing, self.settings.guard
@@ -672,7 +699,9 @@ class AdminWeb:
         silence = timedelta(hours=self.settings.guard.source_silence_hours or 12)
         rows = []
         for name, st in sorted(self.pipeline.status.items()):
-            if st.checked_at is None:
+            if st.retry_at and st.retry_at > now:
+                state = f'<span class="pill warn">пауза до {fmt_dt(st.retry_at)} UTC</span>'
+            elif st.checked_at is None:
                 state = '<span class="pill">ещё не опрашивалась</span>'
             elif st.error_at and (not st.found_at or st.error_at > st.found_at):
                 state = '<span class="pill bad">ошибка</span>'
@@ -1299,6 +1328,8 @@ class AdminWeb:
             "ai_tokens_today": self.db.tokens_since(utcnow().date().isoformat()),
             "ai_tokens_month": self.db.tokens_since(utcnow().replace(day=1).date().isoformat()),
             "ai_daily_tokens_total": self.settings.ai.daily_tokens_total,
+            "ai_daily_paid_tokens": self.settings.ai.daily_paid_tokens,
+            "ai_paid_tokens_today": self.db.paid_tokens_today(),
             # цепочка ИИ-провайдеров: сколько ответов и ошибок с запуска, кто отложен
             "ai_providers": self.llm.status() if self.llm else [],
             "backups": self._backups_json(),

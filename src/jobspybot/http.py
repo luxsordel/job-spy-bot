@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,12 +14,27 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_STATUSES = frozenset({500, 502, 503, 504})
+
+
+def retry_delay(value: str) -> float:
+    """Retry-After допускает и секунды, и HTTP-date (RFC 9110, §10.2.3)."""
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(min(int(value[:12]), 10**10))
+    try:
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=UTC)
+        return max(0.0, (until - datetime.now(UTC)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
 
 
 class HttpError(Exception):
-    def __init__(self, status: int, url: str, body: str = "") -> None:
-        super().__init__(f"HTTP {status} for {url}: {body[:200]}")
+    def __init__(self, status: int, url: str, body: str = "", *, retry_after: float = 0) -> None:
+        super().__init__(f"HTTP {status} ({urlsplit(url).hostname})")
+        self.retry_after = retry_after
         self.status = status
         self.url = url
         self.body = body
@@ -43,6 +60,7 @@ class Http:
         self._retries = retries
         self._min_interval = min_interval
         self._last_hit: dict[str, float] = {}
+        self._blocked: dict[str, tuple[float, int]] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
 
     @property
@@ -56,6 +74,10 @@ class Http:
             wait = self._last_hit.get(host, 0.0) + self._min_interval - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
+            until, code = self._blocked.get(host, (0, 0))
+            remaining = until - time.monotonic()
+            if remaining > 0:
+                raise HttpError(code, url, retry_after=remaining)
             self._last_hit[host] = time.monotonic()
 
     async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
@@ -71,12 +93,16 @@ class Http:
             else:
                 if resp.status_code < 400:
                     return resp
+                pause = retry_delay(resp.headers.get("Retry-After", ""))
+                if resp.status_code == 429 or pause:
+                    pause = pause or 30 * 60
+                    host = urlsplit(url).netloc
+                    until = max(self._blocked.get(host, (0, 0))[0], time.monotonic() + pause)
+                    self._blocked[host] = (until, resp.status_code)
+                    raise HttpError(resp.status_code, str(resp.url), retry_after=pause)
                 if resp.status_code not in RETRY_STATUSES or attempt == self._retries:
                     raise HttpError(resp.status_code, str(resp.url), resp.text)
                 log.info("%s %s: HTTP %d, повтор %d", method, url[:120], resp.status_code, attempt)
-                retry_after = resp.headers.get("Retry-After", "")
-                if retry_after.isdigit():
-                    delay = max(delay, min(float(retry_after), 60.0))
             await asyncio.sleep(delay)
             delay *= 2
         raise AssertionError("unreachable")
