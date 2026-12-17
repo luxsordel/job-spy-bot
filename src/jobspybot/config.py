@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from jobspybot import __version__
+from jobspybot.private_files import private_tmp
 
 USER_AGENT = f"job-spy-bot/{__version__} (+https://github.com/luxsordel/job-spy-bot)"
 
@@ -150,12 +151,12 @@ def save_overrides(path: Path, changes: Mapping[str, str]) -> dict[str, str]:
             current[key] = value
         else:
             current.pop(key, None)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     body = "# Правки из веб-админки. Перекрывают .env, но не переменные окружения.\n"
     body += "".join(f'{k}="{v}"\n' for k, v in sorted(current.items()))
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(body, encoding="utf-8")
-    tmp.replace(path)
+    with private_tmp(path.parent, ".tmp") as tmp:
+        tmp.write_text(body, encoding="utf-8")
+        tmp.replace(path)
     return current
 
 

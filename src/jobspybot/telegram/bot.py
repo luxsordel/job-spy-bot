@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from jobspybot import feedback, market, notify
 from jobspybot.billing import PRO, SUBSCRIPTION_PERIOD_SECONDS, Billing
@@ -447,10 +447,11 @@ class Bot:
             except TelegramError as exc:
                 log.warning("cannot notify admin %s: %s", admin, exc)
 
-    async def send_backup(self, filename: str, data: bytes, caption: str) -> None:
+    async def send_backup(self, filename: str, data: BinaryIO, caption: str) -> None:
         """Свежий бэкап базы — файлом каждому админу (копия вне сервера)."""
         for admin in self.settings.admin_ids:
             try:
+                data.seek(0)
                 await self.api.upload_document(admin, filename, data, caption)
             except Exception as exc:
                 log.warning("cannot send backup to admin %s: %r", admin, exc)

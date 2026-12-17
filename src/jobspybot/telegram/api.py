@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 
@@ -90,7 +90,7 @@ class TelegramAPI:
         )
 
     async def upload_document(
-        self, chat_id: int, filename: str, data: bytes, caption: str = ""
+        self, chat_id: int, filename: str, data: bytes | BinaryIO, caption: str = ""
     ) -> dict[str, Any]:
         """Отправка файла с диска (бэкап базы) — multipart, не file_id."""
         form = {"chat_id": str(chat_id)}
