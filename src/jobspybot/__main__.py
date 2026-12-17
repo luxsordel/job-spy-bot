@@ -11,6 +11,7 @@ import sys
 from jobspybot.config import ConfigError, Settings, load_env, overrides_path
 from jobspybot.http import Http
 from jobspybot.sources import REGISTRY, SourceUnavailable, build_sources
+from jobspybot.sources.base import FeedSource
 
 log = logging.getLogger("jobspybot")
 
@@ -18,7 +19,7 @@ log = logging.getLogger("jobspybot")
 async def check_sources(settings: Settings, query: str, *, strict: bool = False) -> int:
     """Диагностика: прогнать поиск по всем площадкам и показать результат.
 
-    `strict` — пустая выдача тоже считается сбоем: так обычно ломается вёрстка площадки.
+    Для лент strict проверяет исходные записи, а не наличие конкретной профессии.
     """
     http = Http(user_agent=settings.user_agent, timeout=settings.http_timeout)
     sources = build_sources(http, settings)
@@ -36,10 +37,17 @@ async def check_sources(settings: Settings, query: str, *, strict: bool = False)
                 continue
             except Exception as exc:
                 failed += 1
-                print(f"[{name}] ошибка: {exc!r}")
+                print(f"[{name}] ошибка: {type(exc).__name__}")
                 continue
-            print(f"[{name}] найдено {len(found)}")
-            if strict and not found:
+            feed = isinstance(source, FeedSource)
+            total = source.feed_size if feed else len(found)
+            info = f", в ленте {total}" if feed else ""
+            print(f"[{name}] найдено {len(found)}{info}")
+            if feed and source.partial_errors:
+                errors = ", ".join(f"{k}: {v}" for k, v in source.partial_errors.items())
+                print(f"[{name}] частичная ошибка: {errors}")
+                failed += int(strict)
+            if strict and not total:
                 failed += 1
                 print(f"[{name}] пустая выдача")
             for v in found[:3]:
@@ -56,7 +64,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("run", help="запустить бота (по умолчанию)")
     chk = sub.add_parser("check-sources", help="проверить работу площадок")
     chk.add_argument("query", nargs="?", default="python")
-    chk.add_argument("--strict", action="store_true", help="пустая выдача площадки — тоже ошибка")
+    chk.add_argument(
+        "--strict", action="store_true", help="пустая площадка или частичный сбой — ошибка"
+    )
     args = parser.parse_args(argv)
 
     try:

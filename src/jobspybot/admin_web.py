@@ -703,6 +703,8 @@ class AdminWeb:
                 state = f'<span class="pill warn">пауза до {fmt_dt(st.retry_at)} UTC</span>'
             elif st.checked_at is None:
                 state = '<span class="pill">ещё не опрашивалась</span>'
+            elif st.error_at and st.error_at == st.found_at:
+                state = '<span class="pill warn">частично доступна</span>'
             elif st.error_at and (not st.found_at or st.error_at > st.found_at):
                 state = '<span class="pill bad">ошибка</span>'
             elif st.found_at and now - st.found_at < silence:
@@ -715,12 +717,24 @@ class AdminWeb:
                     state,
                     fmt_dt(st.checked_at),
                     str(st.last_count),
+                    str(st.feed_size) if st.feed_size is not None else "—",
+                    str(st.not_modified) if st.feed_size is not None else "—",
                     fmt_dt(st.found_at),
                     f'<span class="muted">{escape(st.error[:120])}</span>' if st.error else "",
                 )
             )
         return table(
-            ["Площадка", "Статус", "Проверка", "Найдено", "Последняя вакансия", "Ошибка"], rows
+            [
+                "Площадка",
+                "Статус",
+                "Проверка",
+                "Совпадения",
+                "В ленте",
+                "HTTP 304",
+                "Были данные",
+                "Ошибка",
+            ],
+            rows,
         )
 
     def _alerts_table(self) -> str:

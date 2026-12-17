@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>2D Animator at Example Studio</title>
+    <link>https://example.test/jobs/anim</link><guid>anim-1</guid>
+    <description><![CDATA[Remote · Contract: <p>Harmony &amp; TVPaint</p>]]></description>
+    <pubDate>Fri, 11 Dec 2026 06:59:08 GMT</pubDate>
+  </item>
+  <item>
+    <title>Studio is hiring an Illustrator to work from United Kingdom</title>
+    <link>https://example.test/jobs/draw</link><guid>https://example.test/jobs/draw</guid>
+    <description>Draw environments.</description><pubDate>Thu, 17 Dec 2026 00:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <title>Studio: Gameplay and Technical Animator (m/f/d)</title>
+    <link>https://example.test/jobs/tech</link><guid>gc_123</guid>
+    <description>Animation</description><pubDate>Wed, 16 Dec 2026 16:41 GMT</pubDate>
+  </item>
+  <item>
+    <title>Data Analyst at Sample LLC</title><author>Sample LLC</author>
+    <link>https://example.test/jobs/data</link><guid>data</guid>
+    <pubDate>Tue, 24 Nov 2026 15:28:47 GMT</pubDate>
+  </item>
+  <item><title>Invalid link</title><link>javascript:alert(1)</link></item>
+</channel></rss>

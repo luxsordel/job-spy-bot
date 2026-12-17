@@ -4,16 +4,19 @@
 """
 
 from jobspybot.sources import (  # noqa: F401
+    creative_rss,
     getmatch,
     habr,
     hh,
     himalayas,
     hirify,
+    jobicy,
     jobsge,
     justjoin,
     nofluffjobs,
     praca,
     remoteok,
+    studios,
     superjob,
     telegram_channels,
     weworkremotely,
@@ -39,6 +42,14 @@ SOURCE_ORDER = (
     "remoteok",
     "weworkremotely",
     "workingnomads",
+    "jobicy",
+    "realworkfromanywhere",
+    "findgamejobs",
+    "workwithindies",
+    "gamescareer",
+    "greenhouse",
+    "lever",
+    "ashby",
 )
 assert set(SOURCE_ORDER) == set(REGISTRY), "SOURCE_ORDER не совпадает с REGISTRY"
 

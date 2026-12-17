@@ -23,6 +23,7 @@ from jobspybot.http import HttpError
 from jobspybot.models import Vacancy
 from jobspybot.relevance import Fit, mismatch_reason, role_fit, user_families
 from jobspybot.sources import Source, SourceUnavailable
+from jobspybot.sources.base import FeedSource
 
 log = logging.getLogger(__name__)
 # поиск по площадкам — отдельный раздел живого лога в админке
@@ -72,6 +73,8 @@ class SourceStatus:
 
     checked_at: datetime | None = None
     last_count: int = 0
+    feed_size: int | None = None
+    not_modified: int = 0
     found_at: datetime | None = None  # когда последний раз нашлась хоть одна вакансия
     error: str = ""
     error_at: datetime | None = None
@@ -185,6 +188,13 @@ class Pipeline:
                 log.warning("%s: %s, пауза %.0f с", name, detail, delay)
                 stats.errors[name] = detail
                 break
+        if isinstance(source, FeedSource) and result:
+            status.feed_size = source.feed_size
+            status.not_modified = source.not_modified
+            if source.partial_errors:
+                details = ", ".join(f"{k}: {v}" for k, v in source.partial_errors.items())
+                stats.errors[name] = f"Частично недоступно — {details}"[:300]
+                delay = max(delay, source.retry_until - time.monotonic())
         now = self.clock()
         if delay or status.retry_at:
             status.retry_at = now + timedelta(seconds=delay) if delay else None
@@ -193,7 +203,7 @@ class Pipeline:
             )
         status.checked_at = now
         status.last_count = sum(len(v) for v in result.values())
-        if status.last_count:
+        if status.last_count or (result and status.feed_size):
             status.found_at = now
         if name in stats.errors:
             status.error, status.error_at = stats.errors[name][:300], now

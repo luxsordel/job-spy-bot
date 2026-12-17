@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from abc import ABC, abstractmethod
@@ -114,15 +115,24 @@ class FeedSource(Source):
         super().__init__(http, settings)
         self._feed: list[Vacancy] = []
         self._fetched_at = float("-inf")
+        self._refresh_lock = asyncio.Lock()
+        self.partial_errors: dict[str, str] = {}
+        self.not_modified = 0
+        self.retry_until = 0.0
+
+    @property
+    def feed_size(self) -> int:
+        return len(self._feed)
 
     @abstractmethod
     async def fetch_feed(self) -> list[Vacancy]:
         """Вся свежая лента площадки."""
 
     async def feed(self) -> list[Vacancy]:
-        if time.monotonic() - self._fetched_at > self.feed_ttl:
-            self._feed = await self.fetch_feed()
-            self._fetched_at = time.monotonic()
+        async with self._refresh_lock:
+            if time.monotonic() - self._fetched_at > self.feed_ttl:
+                self._feed = await self.fetch_feed()
+                self._fetched_at = time.monotonic()
         return self._feed
 
     async def search(self, query: str) -> list[Vacancy]:
