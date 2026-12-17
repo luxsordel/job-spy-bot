@@ -36,6 +36,7 @@ from jobspybot.ai.client import (
 )
 from jobspybot.ai.compress import compress_description
 from jobspybot.config import AISettings
+from jobspybot.creative import creative_roles
 from jobspybot.db import Application, Database, Resume, User, utcnow
 from jobspybot.filters import LEVEL_TITLES, local_score
 from jobspybot.geo import regions_text
@@ -105,6 +106,13 @@ EVAL_SYSTEM = """Ты оцениваешь, насколько вакансия 
 "by_note": "до 70 символов или пусто"}
 Пиши коротко, без повторов.
 """
+
+ART_EVAL = """Сравни технику, стиль и конкретные задачи. Отличай обязательное владение \
+программой от пожелания. Если нужен шоурил или портфолио, укажи, какие примеры приложить. \
+Не приписывай кандидату навыки или работы, которых нет в профиле."""
+
+ART_LETTER = """Свяжи технику кандидата с задачами студии. Не придумывай готовое \
+портфолио, шоурил, ссылки или вложения."""
 
 PROFILE_EDIT_SYSTEM = """Пользователь бота поиска работы пишет, что хочет изменить в поиске.
 Верни только JSON с полями, которые нужно изменить (остальные не включай):
@@ -472,7 +480,8 @@ class AIService:
         )
         if reactions:
             context += "; " + reactions
-        key = profiles_hash(resumes, context)
+        art = ART_EVAL if creative_roles(vacancy.title) else ""
+        key = profiles_hash(resumes, context + art)
         cached = self.db.get_ai_cache(vacancy.uid, key)
         if cached:
             log.info("ИИ оценка «%s» для %s: из кэша", vacancy.title[:60], user.id)
@@ -487,7 +496,7 @@ class AIService:
             try:
                 text = await self._ask(
                     user,
-                    f"{EVAL_SYSTEM}\nКандидат: {context}\n\nРезюме кандидата:\n"
+                    f"{EVAL_SYSTEM}{art}\nКандидат: {context}\n\nРезюме кандидата:\n"
                     + profiles_block(resumes),
                     vacancy_prompt(vacancy, description),
                     what="оценка вакансии",
@@ -587,7 +596,8 @@ class AIService:
         try:
             return await self._ask(
                 user,
-                f"{LETTER_SYSTEM}\nКандидат: {self.db.get_profile(user.id).context_line()}\n"
+                f"{LETTER_SYSTEM}{ART_LETTER if creative_roles(vacancy.title) else ''}\n"
+                f"Кандидат: {self.db.get_profile(user.id).context_line()}\n"
                 f"Профиль кандидата:\n{resume.profile or redact_contacts(resume.text[:3000])}",
                 vacancy_prompt(vacancy, description),
                 what="сопроводительное письмо",

@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from typing import ClassVar
 
 from jobspybot.config import Settings
+from jobspybot.creative import creative_match, creative_roles, preset_roles
 from jobspybot.http import Http
 from jobspybot.models import Vacancy
 
@@ -86,7 +87,12 @@ def matches_query(query: str, text: str) -> bool:
     Латиница — целым словом («java» не находит «javascript»), кириллица — с начала слова,
     чтобы «аналитик» находил «аналитика» и «аналитиков».
     """
-    words = query_words(query)
+    if wanted := preset_roles(query):
+        return creative_match(wanted, creative_roles(text))
+    return _matches_words(query_words(query), text)
+
+
+def _matches_words(words: list[str], text: str) -> bool:
     hay = " " + " ".join(_WORD.findall(text.lower().replace("ё", "е"))) + " "
 
     def found(word: str) -> bool:
@@ -120,8 +126,20 @@ class FeedSource(Source):
         return self._feed
 
     async def search(self, query: str) -> list[Vacancy]:
-        found = [v for v in await self.feed() if matches_query(query, self.haystack(v))]
-        return found[: self.page_size]
+        found = []
+        wanted = preset_roles(query)
+        words = query_words(query) if not wanted else []
+        for v in await self.feed():
+            matches = (
+                creative_match(wanted, creative_roles(v.title))
+                if wanted
+                else _matches_words(words, self.haystack(v))
+            )
+            if matches:
+                found.append(v)
+                if len(found) >= self.page_size:
+                    break
+        return found
 
     def haystack(self, v: Vacancy) -> str:
         """Где искать слова запроса: название и теги."""

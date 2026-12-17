@@ -17,6 +17,7 @@ from typing import Any
 from jobspybot import feedback, market, notify
 from jobspybot.billing import PRO, SUBSCRIPTION_PERIOD_SECONDS, Billing
 from jobspybot.config import Settings
+from jobspybot.creative import creative_roles
 from jobspybot.db import Application, Database, Resume, User, utcnow
 from jobspybot.filters import COUNTRIES, UserFilters
 from jobspybot.guard import RateLimiter
@@ -1078,8 +1079,12 @@ class Bot:
         self, user: User, *, ctx: str, done: dict[str, str] | None = None
     ) -> dict[str, Any]:
         selected = {q.lower() for q in user.filters.queries}
-        keys = list(r.DIRECTIONS)
-        rows = []
+        keys = [k for k in r.DIRECTIONS if k not in r.SPECIALTIES]
+        art_selected = sum(query in selected for _, query, _ in r.SPECIALTIES.values())
+        label = "Анимация и иллюстрация"
+        if art_selected:
+            label += f" · {art_selected} ✓"
+        rows = [[button(label, data=f"{ctx}:art")]]
         for i in range(0, len(keys), 2):
             rows.append(
                 [
@@ -1112,6 +1117,33 @@ class Bot:
         ]
         rows.append(nav)
         return inline_keyboard(*rows)
+
+    async def _art_directions(self, user: User, cb: dict, msg: dict, ctx: str, key: str) -> None:
+        """Общий экран для анкеты и фильтров. Смена страницы не меняет запросы."""
+        note = self._toggle_query(user, r.DIRECTIONS[key][1]) if key in r.SPECIALTIES else None
+        await self.api.answer_callback(cb["id"], note)
+        selected = {q.lower() for q in user.filters.queries}
+        done = "pq:next:directions" if ctx == "pq" else "f:menu"
+        markup = self._toggle_markup(
+            ctx,
+            "dir",
+            {k: item[0] for k, item in r.SPECIALTIES.items()},
+            [k for k, item in r.SPECIALTIES.items() if item[1] in selected],
+            nav=[
+                button("← Все направления", data=f"{ctx}:dir"),
+                button("Готово →", data=done, style=PRIMARY),
+            ],
+        )
+        plan = self.billing.plan(user)
+        await self.edit(
+            msg,
+            "<b>Анимация и иллюстрация</b>\n\n"
+            "Выбери работу, которую хочешь делать. Для 2D-анимации я также ищу "
+            "художников-аниматоров, покадровую анимацию и перекладку. "
+            "Если рисуешь планы сцен, добавь «Раскадровку».\n\n"
+            f"Выбрано направлений · {len(selected)} из {plan.max_queries}",
+            markup,
+        )
 
     def _toggle_query(self, user: User, query: str, *, add_only: bool = False) -> str | None:
         """Добавить/убрать направление. Возвращает текст ошибки, если упёрлись в тариф."""
@@ -1286,6 +1318,10 @@ class Bot:
         today = self.db.sent_today(user.id)
         limit = plan.daily_vacancies
         tokens = self.db.tokens_today(user.id)
+        reasons = self.db.filter_reasons(user.id)
+        actions = [button("Настроить фильтры", data="f:menu")]
+        if any(creative_roles(q) for q in user.filters.queries):
+            actions.append(button("Анимация и арт", data="f:art"))
         await self.reply(
             user,
             "<b>Статистика за 7 дней</b>\n"
@@ -1295,6 +1331,9 @@ class Bot:
                     str(s.get("sent", 0) + s.get("liked", 0) + s.get("disliked", 0)),
                 ),
                 f"Отсеял фильтрами: {s.get('filtered', 0)}",
+                "Чаще всего — " + ", ".join(f"{key} · {n}" for key, n in reasons)
+                if reasons
+                else "",
                 f"Отсеял ИИ как неподходящие: {s.get('ai_rejected', 0)}",
                 f"👍 {s.get('liked', 0)} · 👎 {s.get('disliked', 0)}",
             )
@@ -1303,6 +1342,7 @@ class Bot:
             + " вакансий, "
             f"ИИ — {tokens * 100 // max(1, self.billing.ai_token_limit(user))}% дневного лимита"
             + funnel_line(self.db.application_funnel(user.id)),
+            inline_keyboard(actions),
         )
 
     async def show_help(self, user: User) -> None:
@@ -2319,7 +2359,12 @@ class Bot:
         note = None
         answered = False
         rerender: str | None = None
-        if action == "dir" and arg in r.DIRECTIONS:
+        if action == "art" or (action == "dir" and arg in r.SPECIALTIES):
+            await self._art_directions(user, cb, msg, "pq", arg if action == "dir" else "")
+            return
+        if action == "dir" and not arg:
+            rerender = "directions"
+        elif action == "dir" and arg in r.DIRECTIONS:
             note = self._toggle_query(user, r.DIRECTIONS[arg][1])
             rerender = "directions"
         elif (
@@ -2443,6 +2488,9 @@ class Bot:
         if action == "menu":
             text, markup = self._filters_menu(user)
             await self.edit(msg, text, markup)
+        elif action == "art" or (action == "dir" and arg in r.SPECIALTIES):
+            await self._art_directions(user, cb, msg, "f", arg if action == "dir" else "")
+            return
         elif action == "dir":
             if arg in r.DIRECTIONS:
                 note = self._toggle_query(user, r.DIRECTIONS[arg][1])
@@ -2505,7 +2553,9 @@ class Bot:
             )
         elif action == "src":
             if arg in self.available_sources:
-                enabled = list(f.sources or self.available_sources)
+                enabled = [
+                    s for s in f.sources or self.available_sources if s in self.available_sources
+                ]
                 enabled = [s for s in enabled if s != arg] if arg in enabled else [*enabled, arg]
                 if not enabled:
                     note = "Нужна хотя бы одна площадка"

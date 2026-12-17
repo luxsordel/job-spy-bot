@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
+from jobspybot.creative import SKILL_ALIASES
 from jobspybot.geo import eligible, regions_text
 from jobspybot.limits import safe_salary
 from jobspybot.models import Level, Vacancy
@@ -301,11 +302,12 @@ def local_score(v: Vacancy, skills: list[str]) -> int:
     title = v.title.lower()
     body = " ".join([*v.skills, v.snippet, (v.description or "")[:1500]]).lower()
     hits = 0.0
-    for skill in skills:
-        if contains_term(title, skill):
+    groups = {SKILL_ALIASES.get(s.lower().strip(), (s,)) for s in skills}
+    for terms in groups:
+        if any(contains_term(title, term) for term in terms):
             hits += 2
-        elif contains_term(body, skill):
+        elif any(contains_term(body, term) for term in terms):
             hits += 1
     # 3 «сильных» совпадения (или 6 слабых) уже дают 100
-    target = min(len(skills), 3) * 2
+    target = min(len(groups), 3) * 2
     return min(100, round(hits * 100 / target))

@@ -14,6 +14,7 @@ from datetime import datetime
 from html import escape
 
 from jobspybot.billing import FREE, PRO, Plan
+from jobspybot.creative import SPECIALTIES, creative_roles
 from jobspybot.filters import COUNTRIES, LEVEL_TITLES, UserFilters
 from jobspybot.market import Range, country_title
 from jobspybot.models import Level, Vacancy
@@ -117,6 +118,7 @@ DIRECTIONS: dict[str, tuple[str, str]] = {
     "an": ("Аналитик", "системный аналитик"),
     "pm": ("Project / Product", "project manager"),
     "ux": ("UI/UX дизайн", "ui ux designer"),
+    **{key: (label, query) for key, (label, query, _) in SPECIALTIES.items()},
 }
 LEVEL_BUTTONS = {
     Level.INTERN.value: "Стажёр",
@@ -230,7 +232,8 @@ def search_summary(
         salary += ", без вилки — скрывать"
     queries = f.queries
     over = len(queries) - plan.max_queries
-    q_line = field("Направления", _list(queries[: plan.max_queries], "не заданы"))
+    active = queries[: plan.max_queries]
+    q_line = field("Направления", _list(active, "не заданы"))
     if over > 0:
         q_line += f" <i>(+{over} — в Pro)</i>"
     status = "⚪ На паузе" if paused else f"🟢 Активен · проверяю каждые {_every(check_every_min)}"
@@ -241,6 +244,9 @@ def search_summary(
             "",
             card(
                 q_line,
+                "Учитываю русские и английские названия. 2D и 3D выбираются отдельно."
+                if any(creative_roles(q) for q in active)
+                else "",
                 field("Уровень", escape(levels)),
                 field("Страны", escape(countries)),
                 field("Только удалёнка", "да" if f.remote_only else "нет"),
@@ -251,7 +257,7 @@ def search_summary(
             card(
                 field(
                     "Площадки",
-                    f"{len([s for s in sources if s in REGISTRY])} из {len(available_sources)}",
+                    f"{len(set(sources) & set(available_sources))} из {len(available_sources)}",
                 ),
                 field("Резюме", str(resumes) if resumes else "нет"),
                 field("Порог ИИ", f"{f.ai_threshold}/100"),

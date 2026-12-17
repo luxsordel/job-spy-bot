@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from jobspybot.creative import creative_match, creative_roles, preset_roles
 from jobspybot.models import Vacancy, normalize_currency
 from jobspybot.sources.base import Source, register
 from jobspybot.text import html_to_text, parse_iso
@@ -31,7 +32,15 @@ class GetMatch(Source):
         data = await self.http.get_json(
             f"{BASE}/api/offers", params={"q": query, "limit": self.page_size, "offset": 0}
         )
-        return [self.parse_item(o) for o in data.get("offers", []) if o.get("is_active", True)]
+        # Поиск иногда возвращает всю страницу даже для узкого запроса.
+        # Проверяем должность до дорогого разбора HTML и сохранения в БД.
+        wanted = preset_roles(query)
+        return [
+            self.parse_item(o)
+            for o in data.get("offers", [])
+            if o.get("is_active", True)
+            and (not wanted or creative_match(wanted, creative_roles(o.get("position") or "")))
+        ]
 
     def parse_item(self, item: dict[str, Any]) -> Vacancy:
         locs = item.get("location_requirements") or []

@@ -16,6 +16,7 @@ from jobspybot import notify
 from jobspybot.ai.service import Analysis
 from jobspybot.billing import Billing
 from jobspybot.config import Settings
+from jobspybot.creative import CREATIVE, creative_match, creative_roles, search_terms
 from jobspybot.db import Database, User
 from jobspybot.filters import check, local_score
 from jobspybot.http import HttpError
@@ -143,7 +144,7 @@ class Pipeline:
             for name in user.filters.sources or self.sources:
                 if name in self.sources:
                     for q in self.queries(user):
-                        plan[name].add(q.strip().lower())
+                        plan[name].update(search_terms(q.strip().lower(), name))
         return plan
 
     async def _fetch_source(
@@ -257,10 +258,15 @@ class Pipeline:
         """
         f = user.filters
         names = set(f.sources or self.sources)
-        queries = {q.strip().lower() for q in self.queries(user)}
+        queries = {
+            (name, term)
+            for name in names
+            for q in self.queries(user)
+            for term in search_terms(q.strip().lower(), name)
+        }
         pool: dict[str, Vacancy] = {}
         for (name, query), vacancies in found.items():
-            if name in names and query in queries:
+            if (name, query) in queries:
                 for v in vacancies:
                     pool.setdefault(v.uid, v)
 
@@ -271,20 +277,33 @@ class Pipeline:
             skill_sets.append(f.skills)
 
         wanted = self.wanted_roles(user)
+        art_ai = bool(wanted & CREATIVE and self.evaluator and self.evaluator.is_ready(user))
         passed: list[tuple[int, Vacancy, Fit]] = []
         seen_fp: set[str] = set()
         waiting = self.db.pending_ai_retries(user.id) if self.evaluator else set()
+        reconsider = {
+            v.uid
+            for v in pool.values()
+            if art_ai
+            and f.min_local_score <= 33
+            and creative_match(wanted, creative_roles(v.title))
+        }
+        known = self.db.known_uids(user.id, pool.values(), reconsider=reconsider)
         for v in pool.values():
             if v.uid in waiting:
                 continue
-            if v.fingerprint in seen_fp or self.db.is_known(user.id, v):
+            if v.uid in known or v.fingerprint in seen_fp:
                 continue
             seen_fp.add(v.fingerprint)
             reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days)
             fit = role_fit(v.title, wanted)
             if reason is None and fit is Fit.MISMATCH:
                 reason = mismatch_reason(v.title, wanted)
-            score = max((local_score(v, s) for s in skill_sets), default=local_score(v, []))
+            score = max((local_score(v, s) for s in skill_sets), default=50)
+            if art_ai and fit == Fit.MATCH and creative_match(wanted, creative_roles(v.title)):
+                # При точной творческой роли краткое объявление без названий программ
+                # заслуживает проверки ИИ. Сохраняем более строгий пользовательский порог.
+                score = max(score, 33)
             if reason is None and skill_sets and score < f.min_local_score:
                 reason = f"мало совпадений навыков ({score})"
             if reason:
@@ -324,7 +343,9 @@ class Pipeline:
             if stats is not None:
                 stats.queued += 1
             return False
-        self.db.record(user.id, vacancy, "pending", score=score)
+        self.db.record(
+            user.id, vacancy, "pending", score=ai_score if ai_score is not None else score
+        )
         delivery_id = self.db.delivery_id(user.id, vacancy.uid)
         assert delivery_id is not None
         try:
@@ -372,22 +393,15 @@ class Pipeline:
                     await self._ai_unavailable(user)
                     break
                 invalid_in_row = 0
-                if analysis is not None:
-                    stats.ai_calls += 1
-                    if analysis.score < user.filters.ai_threshold or analysis.by == "no":
-                        self.db.record(
-                            user.id, vacancy, "ai_rejected", analysis.verdict, analysis.score
-                        )
-                        stats.ai_rejected += 1
-                        log.info(
-                            "ИИ отклонил для %s: «%s» (%d)",
-                            who(user),
-                            vacancy.title[:80],
-                            analysis.score,
-                        )
-                        continue
-                    extra = analysis.render()
-                    ai_score = analysis.score
+                stats.ai_calls += 1
+                if analysis.score < user.filters.ai_threshold or analysis.by == "no":
+                    self.db.record(
+                        user.id, vacancy, "ai_rejected", analysis.verdict, analysis.score
+                    )
+                    stats.ai_rejected += 1
+                    continue
+                extra = analysis.render()
+                ai_score = analysis.score
             if await self.deliver(user, vacancy, score, extra, ai_score, stats):
                 stats.sent += 1
                 log.info(
