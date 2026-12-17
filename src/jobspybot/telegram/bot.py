@@ -12,11 +12,12 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from jobspybot import feedback, market, notify
 from jobspybot.billing import PRO, SUBSCRIPTION_PERIOD_SECONDS, Billing
 from jobspybot.config import Settings
+from jobspybot.creative import creative_roles
 from jobspybot.db import Application, Database, Resume, User, utcnow
 from jobspybot.filters import COUNTRIES, UserFilters
 from jobspybot.guard import RateLimiter
@@ -50,6 +51,7 @@ from jobspybot.resume_files import (
     title_from_filename,
 )
 from jobspybot.sources import REGISTRY, SOURCE_ORDER
+from jobspybot.sources.boards import BoardFeed
 from jobspybot.telegram import render as r
 from jobspybot.telegram.api import (
     DANGER,
@@ -130,9 +132,8 @@ COMMANDS = [
 BOT_NAME = r.BRAND
 BOT_DESCRIPTION = (
     "JobSpy — личный агент по поиску работы.\n\n"
-    "• 15 сайтов и Telegram-каналов: Беларусь, Россия, Казахстан, Грузия, Польша "
-    "и удалёнка по миру\n"
-    "• ИИ читает каждую вакансию и оценивает шанс на оффер под твоё резюме\n"
+    "• Ищу на сайтах вакансий и карьерных страницах компаний, включая игровые студии\n"
+    "• Сравниваю требования с твоим опытом и навыками\n"
     "• Предупреждаю, если вакансия закрыта для граждан РБ\n"
     "• Готовлю отклик: лучшее резюме и сопроводительное письмо\n\n"
     "Нажми «Старт» — настройка займёт минуту."
@@ -281,6 +282,7 @@ class Bot:
         self.extra_buttons: dict[str, tuple[str, CallbackHook]] = {}
         #: разбор фразы «хочу только гибрид…» в правку профиля (подключается модулем ИИ)
         self.on_profile_edit: EditHook | None = None
+        self.on_older: Callable[[User], Awaitable[bool]] | None = None
         #: черновик письма рекрутеру, когда на отклик неделю нет ответа (модуль ИИ)
         self.on_followup: FollowupHook | None = None
         self._pending_patch: dict[int, dict[str, Any]] = {}
@@ -446,10 +448,11 @@ class Bot:
             except TelegramError as exc:
                 log.warning("cannot notify admin %s: %s", admin, exc)
 
-    async def send_backup(self, filename: str, data: bytes, caption: str) -> None:
+    async def send_backup(self, filename: str, data: BinaryIO, caption: str) -> None:
         """Свежий бэкап базы — файлом каждому админу (копия вне сервера)."""
         for admin in self.settings.admin_ids:
             try:
+                data.seek(0)
                 await self.api.upload_document(admin, filename, data, caption)
             except Exception as exc:
                 log.warning("cannot send backup to admin %s: %r", admin, exc)
@@ -1078,8 +1081,12 @@ class Bot:
         self, user: User, *, ctx: str, done: dict[str, str] | None = None
     ) -> dict[str, Any]:
         selected = {q.lower() for q in user.filters.queries}
-        keys = list(r.DIRECTIONS)
-        rows = []
+        keys = [k for k in r.DIRECTIONS if k not in r.SPECIALTIES]
+        art_selected = sum(query in selected for _, query, _ in r.SPECIALTIES.values())
+        label = "Анимация и иллюстрация"
+        if art_selected:
+            label += f" · {art_selected} ✓"
+        rows = [[button(label, data=f"{ctx}:art")]]
         for i in range(0, len(keys), 2):
             rows.append(
                 [
@@ -1112,6 +1119,38 @@ class Bot:
         ]
         rows.append(nav)
         return inline_keyboard(*rows)
+
+    async def _art_directions(self, user: User, cb: dict, msg: dict, ctx: str, key: str) -> None:
+        """Общий экран для анкеты и фильтров. Смена страницы не меняет запросы."""
+        note = self._toggle_query(user, r.DIRECTIONS[key][1]) if key in r.SPECIALTIES else None
+        await self.api.answer_callback(cb["id"], note)
+        selected = {q.lower() for q in user.filters.queries}
+        done = "pq:next:directions" if ctx == "pq" else "f:menu"
+        markup = self._toggle_markup(
+            ctx,
+            "dir",
+            {k: item[0] for k, item in r.SPECIALTIES.items()},
+            [k for k, item in r.SPECIALTIES.items() if item[1] in selected],
+            nav=[
+                button("← Все направления", data=f"{ctx}:dir"),
+                button("Готово →", data=done, style=PRIMARY),
+            ],
+        )
+        plan = self.billing.plan(user)
+        await self.edit(
+            msg,
+            "<b>Анимация и иллюстрация</b>\n\n"
+            "Выбери работу, которую хочешь делать. Для 2D-анимации я также ищу "
+            "художников-аниматоров, покадровую анимацию и перекладку. "
+            "Если рисуешь планы сцен, добавь «Раскадровку».\n\n"
+            f"Активно направлений · {min(len(selected), plan.max_queries)} из {plan.max_queries}"
+            + (
+                "\nВ Free ищу по первому направлению. Остальные сохранены для Pro."
+                if len(selected) > plan.max_queries
+                else ""
+            ),
+            markup,
+        )
 
     def _toggle_query(self, user: User, query: str, *, add_only: bool = False) -> str | None:
         """Добавить/убрать направление. Возвращает текст ошибки, если упёрлись в тариф."""
@@ -1146,11 +1185,21 @@ class Bot:
             if user.paused
             else button("Пауза", data="f:pause")
         )
+        art = any(creative_roles(q) for q in user.filters.queries[: plan.max_queries])
+        active = set(user.filters.sources or self.available_sources) & set(self.available_sources)
+        older = (
+            self.on_older
+            and art
+            and self.settings.max_vacancy_age_days < 45
+            and any(issubclass(REGISTRY[name], BoardFeed) for name in active)
+        )
         await self.reply(
             user,
             text,
             inline_keyboard(
                 [button("Изменить", data="f:menu"), pause],
+                [button("Выбрать площадки", data="f:src", style=PRIMARY)] if not active else [],
+                [button("Вакансии за 45 дней", data="f:older")] if older else [],
                 [button("Статистика", data="st:show"), button("Профиль", data="pe:show")],
             ),
         )
@@ -1286,6 +1335,10 @@ class Bot:
         today = self.db.sent_today(user.id)
         limit = plan.daily_vacancies
         tokens = self.db.tokens_today(user.id)
+        reasons = self.db.filter_reasons(user.id)
+        actions = [button("Настроить фильтры", data="f:menu")]
+        if any(creative_roles(q) for q in user.filters.queries):
+            actions.append(button("Анимация и арт", data="f:art"))
         await self.reply(
             user,
             "<b>Статистика за 7 дней</b>\n"
@@ -1295,6 +1348,9 @@ class Bot:
                     str(s.get("sent", 0) + s.get("liked", 0) + s.get("disliked", 0)),
                 ),
                 f"Отсеял фильтрами: {s.get('filtered', 0)}",
+                "Чаще всего — " + ", ".join(f"{key} · {n}" for key, n in reasons)
+                if reasons
+                else "",
                 f"Отсеял ИИ как неподходящие: {s.get('ai_rejected', 0)}",
                 f"👍 {s.get('liked', 0)} · 👎 {s.get('disliked', 0)}",
             )
@@ -1303,6 +1359,7 @@ class Bot:
             + " вакансий, "
             f"ИИ — {tokens * 100 // max(1, self.billing.ai_token_limit(user))}% дневного лимита"
             + funnel_line(self.db.application_funnel(user.id)),
+            inline_keyboard(actions),
         )
 
     async def show_help(self, user: User) -> None:
@@ -1577,7 +1634,7 @@ class Bot:
         await self.reply(user, f"Порог ИИ: {user.filters.ai_threshold}/100")
 
     async def cmd_sources(self, user: User, args: str) -> None:
-        await self.reply(user, self._sources_text(), self._sources_markup(user.filters))
+        await self.reply(user, self._sources_text(user.filters), self._sources_markup(user.filters))
 
     async def cmd_pause(self, user: User, args: str) -> None:
         self.db.set_paused(user.id, True)
@@ -1589,17 +1646,46 @@ class Bot:
 
     # --- площадки ------------------------------------------------------------
 
-    def _sources_text(self) -> str:
-        missing = [REGISTRY[s].title for s in SOURCE_ORDER if s not in self.available_sources]
-        note = f"\n<i>Скоро: {escape(', '.join(missing))}</i>" if missing else ""
-        return "<b>Площадки</b>\nНажми, чтобы включить или выключить." + note
-
-    def _sources_markup(self, f: UserFilters) -> dict[str, Any]:
-        enabled = set(f.sources or self.available_sources)
-        options = {name: REGISTRY[name].title for name in self.available_sources}
-        return self._toggle_markup(
-            "f", "src", options, list(enabled), nav=[button(r.BACK, data="f:menu")]
+    def _sources_text(self, f: UserFilters) -> str:
+        selected = set(f.sources or self.available_sources) & set(self.available_sources)
+        title = f"<b>Площадки · {len(selected)} из {len(self.available_sources)}</b>"
+        if not selected:
+            return title + "\nВыбранные площадки сейчас недоступны. Выбери другие для поиска."
+        return (
+            title
+            + "\nНажми на название, чтобы изменить выбор. Галочка означает, что поиск включён."
         )
+
+    def _sources_markup(self, f: UserFilters, page: int = 0) -> dict[str, Any]:
+        enabled = set(f.sources or self.available_sources)
+        names = self.available_sources[12:] if page else self.available_sources[:12]
+        options = {name: REGISTRY[name].title for name in names}
+        nav = [button(r.BACK, data="f:menu")]
+        if len(self.available_sources) > 12:
+            nav.append(
+                button("← 1 / 2", data="f:src") if page else button("2 / 2 →", data="f:src:next")
+            )
+        markup = self._toggle_markup("f", "src", options, list(enabled), nav=nav)
+        if self.settings.tg_channels or any(creative_roles(q) for q in f.queries):
+            markup["inline_keyboard"].insert(-1, [button("Открыть вручную ↗", data="f:channels")])
+        return markup
+
+    def _manual_sources(self, f: UserFilters) -> dict[str, Any]:
+        rows = []
+        if any(creative_roles(q) for q in f.queries):
+            rows.append(
+                [
+                    button(
+                        "DOU · Анимация", url="https://jobs.dou.ua/vacancies/?category=Animator"
+                    ),
+                    button("DOU · Арт", url="https://jobs.dou.ua/vacancies/?category=Artist"),
+                ]
+            )
+        channels = self.settings.tg_channels
+        for i in range(0, len(channels), 2):
+            rows.append([button(f"@{ch}", url=f"https://t.me/{ch}") for ch in channels[i : i + 2]])
+        rows.append([button("← К площадкам", data="f:src")])
+        return inline_keyboard(*rows)
 
     # --- резюме --------------------------------------------------------------
 
@@ -2319,7 +2405,12 @@ class Bot:
         note = None
         answered = False
         rerender: str | None = None
-        if action == "dir" and arg in r.DIRECTIONS:
+        if action == "art" or (action == "dir" and arg in r.SPECIALTIES):
+            await self._art_directions(user, cb, msg, "pq", arg if action == "dir" else "")
+            return
+        if action == "dir" and not arg:
+            rerender = "directions"
+        elif action == "dir" and arg in r.DIRECTIONS:
             note = self._toggle_query(user, r.DIRECTIONS[arg][1])
             rerender = "directions"
         elif (
@@ -2443,6 +2534,9 @@ class Bot:
         if action == "menu":
             text, markup = self._filters_menu(user)
             await self.edit(msg, text, markup)
+        elif action == "art" or (action == "dir" and arg in r.SPECIALTIES):
+            await self._art_directions(user, cb, msg, "f", arg if action == "dir" else "")
+            return
         elif action == "dir":
             if arg in r.DIRECTIONS:
                 note = self._toggle_query(user, r.DIRECTIONS[arg][1])
@@ -2503,9 +2597,48 @@ class Bot:
                 f"Сейчас: <b>{current}</b>\n\nНапиши стоп-слова через запятую — вакансии с ними "
                 "в названии или компании я пропущу. «-» — очистить.",
             )
+        elif action == "channels":
+            await self.edit(
+                msg,
+                "<b>Открыть вручную</b>\nЭти ссылки не включают рассылку. "
+                "Бот не читает каналы и не отправляет их публикации в ИИ.",
+                self._manual_sources(f),
+            )
+        elif action == "older" and self.on_older:
+            if arg == "one":
+                await self.api.answer_callback(cb["id"])
+                if self.billing.remaining_today(user) == 0:
+                    await self.reply(user, "Сегодня ты уже получил все вакансии по тарифу.")
+                elif not await self.on_older(user):
+                    await self.reply(
+                        user,
+                        "В загруженных лентах пока нет других подходящих вакансий. "
+                        "Проверь выбранные площадки или загляни после следующего поиска.",
+                        inline_keyboard([button("Площадки", data="f:src")]),
+                    )
+                return
+            days = self.settings.max_vacancy_age_days
+            cost = (
+                " Одна карточка займёт одно место в дневном лимите."
+                if self.billing.plan(user).daily_vacancies
+                else ""
+            )
+            await self.edit(
+                msg,
+                f"<b>Вакансии за 45 дней</b>\nВ обычной рассылке — объявления за {days} дн. "
+                "Здесь можно по одной посмотреть более ранние творческие вакансии из последних "
+                "лент. Учитываю направление и фильтры, оценку ИИ не запрашиваю. "
+                "Набор мог закончиться." + cost,
+                inline_keyboard(
+                    [button("Показать одну", data="f:older:one", style=PRIMARY)],
+                    [button("Площадки", data="f:src"), button("Фильтры", data="f:menu")],
+                ),
+            )
         elif action == "src":
             if arg in self.available_sources:
-                enabled = list(f.sources or self.available_sources)
+                enabled = [
+                    s for s in f.sources or self.available_sources if s in self.available_sources
+                ]
                 enabled = [s for s in enabled if s != arg] if arg in enabled else [*enabled, arg]
                 if not enabled:
                     note = "Нужна хотя бы одна площадка"
@@ -2513,7 +2646,8 @@ class Bot:
                     # все включены — храним пустой список, чтобы новые подключались сами
                     f.sources = [] if set(enabled) >= set(self.available_sources) else enabled
                     self.db.save_filters(user.id, f)
-            await self.edit(msg, self._sources_text(), self._sources_markup(f))
+            page = int(arg == "next" or arg in self.available_sources[12:])
+            await self.edit(msg, self._sources_text(f), self._sources_markup(f, page))
         elif action == "thr":
             if arg in ("40", "50", "60", "70", "80"):
                 f.ai_threshold = int(arg)

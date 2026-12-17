@@ -26,9 +26,17 @@ from html import escape
 from typing import Any
 
 from jobspybot import feedback
-from jobspybot.ai.client import LLMError, LLMRouter, parse_json
+from jobspybot.ai.client import (
+    BudgetExhausted,
+    LLMClient,
+    LLMError,
+    LLMRouter,
+    UnusableReply,
+    parse_json,
+)
 from jobspybot.ai.compress import compress_description
 from jobspybot.config import AISettings
+from jobspybot.creative import creative_roles
 from jobspybot.db import Application, Database, Resume, User, utcnow
 from jobspybot.filters import LEVEL_TITLES, local_score
 from jobspybot.geo import regions_text
@@ -98,6 +106,13 @@ EVAL_SYSTEM = """Ты оцениваешь, насколько вакансия 
 "by_note": "до 70 символов или пусто"}
 Пиши коротко, без повторов.
 """
+
+ART_EVAL = """Сравни технику, стиль и конкретные задачи. Отличай обязательное владение \
+программой от пожелания. Если нужен шоурил или портфолио, укажи, какие примеры приложить. \
+Не приписывай кандидату навыки или работы, которых нет в профиле."""
+
+ART_LETTER = """Свяжи технику кандидата с задачами студии. Не придумывай готовое \
+портфолио, шоурил, ссылки или вложения."""
 
 PROFILE_EDIT_SYSTEM = """Пользователь бота поиска работы пишет, что хочет изменить в поиске.
 Верни только JSON с полями, которые нужно изменить (остальные не включай):
@@ -181,8 +196,8 @@ class Analysis:
 
 
 _SALVAGE = {
-    "score": re.compile(r'"score"\s*:\s*"?(\d{1,3})'),
-    "best": re.compile(r'"best"\s*:\s*"?(\d{1,2})'),
+    "score": re.compile(r'"score"\s*:\s*"?(\d{1,3})"?(?=\s*[,}])'),
+    "best": re.compile(r'"best"\s*:\s*"?(\d{1,2})"?(?=\s*[,}])'),
     "by": re.compile(r'"by"\s*:\s*"(ok|risk|no)"'),
     "verdict": re.compile(r'"verdict"\s*:\s*"((?:[^"\\]|\\.)*)"'),
     "by_note": re.compile(r'"by_note"\s*:\s*"((?:[^"\\]|\\.)*)"'),
@@ -193,6 +208,50 @@ def salvage_json(text: str) -> dict[str, Any] | None:
     """Достаёт ключевые поля из ответа, обрезанного по max_tokens. Без балла — None."""
     found = {k: m.group(1) for k, rx in _SALVAGE.items() if (m := rx.search(text))}
     return found if "score" in found else None
+
+
+def evaluation_data(text: str) -> dict[str, Any] | None:
+    """Не кэшируем ошибку как нулевой балл. Сохраняем поддержку обрезанного JSON."""
+    try:
+        data = parse_json(text)
+    except LLMError:
+        data = salvage_json(text)
+    if not data or isinstance(data.get("score"), bool):
+        return None
+    try:
+        score = float(data["score"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not 0 <= score <= 100:
+        return None
+    if "by" in data and str(data["by"]).lower() not in ("ok", "risk", "no"):
+        return None
+    if "best" in data and str(data["best"]) not in ("1", "2", "3"):
+        return None
+    return data
+
+
+def valid_profile(text: str) -> bool:
+    """Строка вместо списка навыков превращала «python» в шесть отдельных букв."""
+    try:
+        data = parse_json(text)
+    except LLMError:
+        return False
+    lists = (
+        "skills",
+        "education",
+        "languages",
+        "directions",
+        "work_formats",
+        "relocation_countries",
+    )
+    if not any(data.get(k) for k in ("summary", "headline", "skills", "directions")):
+        return False
+    return all(
+        data.get(k) is None
+        or (isinstance(data[k], list) and all(isinstance(v, str) for v in data[k]))
+        for k in lists
+    )
 
 
 def profiles_hash(resumes: list[Resume], context: str = "") -> str:
@@ -229,13 +288,14 @@ Describe = Callable[[Vacancy], Awaitable[str]]
 
 
 class AIService:
-    def __init__(self, db: Database, llm: LLMRouter, settings: AISettings) -> None:
+    def __init__(self, db: Database, llm: LLMRouter | LLMClient, settings: AISettings) -> None:
         self.db = db
         self.llm = llm
         self.settings = settings
         self.describe: Describe | None = None
         #: дневной лимит токенов для пользователя (зависит от тарифа)
         self.token_limit: Callable[[User], int] = lambda _user: settings.daily_tokens_per_user
+        self.query_limit: Callable[[User], int] = lambda _user: 10
         #: оповещение админу (ключ для дедупликации, текст) — подключается в app.py
         self.on_alert: Callable[[str, str], Any] | None = None
         #: кому отдаётся резерв общего бюджета (Pro) — подключается в app.py
@@ -268,6 +328,20 @@ class AIService:
             return False
         return True
 
+    def _can_pay(self) -> bool:
+        limit = self.settings.daily_paid_tokens
+        if not limit:
+            return True
+        spent = self.db.paid_tokens_today()
+        if spent < limit:
+            return True
+        if self.on_alert:
+            self.on_alert(
+                f"ai-paid:{utcnow().date().isoformat()}",
+                f"Платные модели на паузе до 00:00 UTC. Израсходовано {spent} из {limit} токенов.",
+            )
+        return False
+
     def _budget_alert(self, what: str, spent: int, total: int) -> None:
         if self.on_alert:
             # ключ с датой — не чаще раза в день на каждый порог
@@ -292,14 +366,21 @@ class AIService:
     ) -> str:
         started = time.monotonic()
         try:
-            reply = await self.llm.chat(system, prompt, **kw)
+            if isinstance(self.llm, LLMRouter):
+                kw["can_spend"] = lambda: self.has_budget(user)
+                kw["can_pay"] = self._can_pay
+                kw["charge_paid"] = self.db.add_paid_tokens
+            reply = await self.llm.chat(
+                system, prompt, charge=lambda n: self.db.add_tokens(user.id, n), **kw
+            )
+        except BudgetExhausted:
+            raise
         except LLMError as exc:
             if str(exc).startswith(("no JSON", "bad JSON", "JSON is not")):
                 raise
             self._provider_failed(exc)
             raise
         self._failures = 0
-        self.db.add_tokens(user.id, reply.tokens)
         log.info(
             "ИИ %s (%s) для %s: %d токенов за %.1f с, у него за сегодня %s из %s",
             what,
@@ -382,6 +463,7 @@ class AIService:
                     what="разбор резюме",
                     max_tokens=1000,
                     json_mode=True,
+                    validate=valid_profile,
                 )
             )
         except LLMError as exc:
@@ -420,50 +502,50 @@ class AIService:
         resumes = self.shortlist(self.candidate_profiles(user), vacancy)
         context = self.db.get_profile(user.id).context_line()
         if user.filters.queries:
-            context += "; ищет: " + ", ".join(user.filters.queries[:10])
+            context += "; ищет: " + ", ".join(user.filters.queries[: self.query_limit(user)])
         reactions = feedback.context(
             self.db.reaction_titles(user.id, "liked", feedback.CONTEXT_TITLES),
             self.db.reaction_titles(user.id, "disliked", feedback.CONTEXT_TITLES),
         )
         if reactions:
             context += "; " + reactions
-        key = profiles_hash(resumes, context)
+        art = ART_EVAL if creative_roles(vacancy.title) else ""
+        key = profiles_hash(resumes, context + art)
         cached = self.db.get_ai_cache(vacancy.uid, key)
         if cached:
             log.info("ИИ оценка «%s» для %s: из кэша", vacancy.title[:60], user.id)
             return Analysis(**json.loads(cached))
-        if not self.has_budget(user):
+        if self.db.ai_retry_pending(user.id, vacancy.uid) or not self.has_budget(user):
             return None
         description = await self._description(vacancy)
-        data: dict[str, Any] | None = None
-        # вторая попытка — только если провайдер вернул обрывок без балла
-        for attempt in (1, 2):
+        # В цепочке проверяем формат ДО выбора провайдера. У одиночного клиента
+        # остаётся одна повторная попытка для обрезанного непустого JSON.
+        routed = isinstance(self.llm, LLMRouter)
+        for attempt in range(1 if routed else 2):
             try:
                 text = await self._ask(
                     user,
-                    f"{EVAL_SYSTEM}\nКандидат: {context}\n\nРезюме кандидата:\n"
+                    f"{EVAL_SYSTEM}{art}\nКандидат: {context}\n\nРезюме кандидата:\n"
                     + profiles_block(resumes),
                     vacancy_prompt(vacancy, description),
-                    what=f"оценка «{vacancy.title[:60]}»",
-                    # с запасом: оплачиваются только реально сгенерированные токены,
-                    # а обрезанный посередине JSON — это выброшенный запрос
+                    what="оценка вакансии",
                     max_tokens=450,
                     json_mode=True,
+                    validate=lambda text: evaluation_data(text) is not None,
                 )
-            except LLMError as exc:
-                log.warning("evaluate %s for %s failed: %s", vacancy.uid, user.id, exc)
+            except UnusableReply as exc:
+                if not routed and attempt == 0 and self.has_budget(user):
+                    continue
+                self.db.defer_ai_retry(user.id, vacancy.uid)
+                log.warning("Оценка отложена: %s", exc)
                 return None
-            try:
-                data = parse_json(text)
-            except LLMError:
-                data = salvage_json(text)
-            if data is not None:
-                break
-            log.info(
-                "evaluate %s: unusable reply (attempt %d): %r", vacancy.uid, attempt, text[:80]
-            )
-        if data is None:
-            return None
+            except LLMError as exc:
+                log.warning("Оценка недоступна: %s", exc)
+                return None
+            break
+        data = evaluation_data(text)
+        assert data is not None  # проверено в LLMClient до выбора ответа
+        self.db.clear_ai_retry(user.id, vacancy.uid)
         analysis = Analysis.from_data(data)
         best = resumes[analysis.best - 1] if 1 <= analysis.best <= len(resumes) else resumes[0]
         analysis.resume_id = best.id or None
@@ -543,7 +625,8 @@ class AIService:
         try:
             return await self._ask(
                 user,
-                f"{LETTER_SYSTEM}\nКандидат: {self.db.get_profile(user.id).context_line()}\n"
+                f"{LETTER_SYSTEM}{ART_LETTER if creative_roles(vacancy.title) else ''}\n"
+                f"Кандидат: {self.db.get_profile(user.id).context_line()}\n"
                 f"Профиль кандидата:\n{resume.profile or redact_contacts(resume.text[:3000])}",
                 vacancy_prompt(vacancy, description),
                 what="сопроводительное письмо",

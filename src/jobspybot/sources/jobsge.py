@@ -6,6 +6,7 @@ import re
 
 from selectolax.lexbor import LexborHTMLParser
 
+from jobspybot.config import Settings
 from jobspybot.models import Vacancy
 from jobspybot.sources.base import Source, register
 from jobspybot.text import clean_ws, html_to_text, parse_day_month
@@ -19,6 +20,12 @@ class JobsGe(Source):
     name = "jobs_ge"
     title = "jobs.ge"
     countries = frozenset({"GE"})
+
+    @classmethod
+    def is_configured(cls, settings: Settings) -> bool:
+        # HTTP 410 с рабочего сервера и снаружи. Проверка после восстановления
+        # возможна через явное включение jobs_ge в ENABLED_SOURCES.
+        return cls.name in settings.enabled_sources
 
     async def search(self, query: str) -> list[Vacancy]:
         html = await self.http.get_text(

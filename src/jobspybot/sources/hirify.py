@@ -1,7 +1,6 @@
-"""Hirify — русскоязычный агрегатор: вакансии с карьерных сайтов компаний и из Telegram-каналов.
+"""Исторический формат Hirify. Сбор для агрегаторов запрещён условиями сервиса.
 
-Публичного API для партнёров нет, берём ту же выдачу, что видит сайт. Бережно: одна страница
-на запрос раз в цикл, общая для всех пользователей; ссылки ведут на hirify.me.
+https://hirify.me/terms-of-service — раздел об автоматизированном доступе.
 """
 
 from __future__ import annotations
@@ -34,6 +33,10 @@ class Hirify(Source):
     name = "hirify"
     title = "Hirify"
     countries = frozenset({"REMOTE", "RU", "BY", "KZ", "GE", "PL"})
+
+    @classmethod
+    def is_configured(cls, settings) -> bool:
+        return False
 
     async def search(self, query: str) -> list[Vacancy]:
         data = await self.http.get_json(

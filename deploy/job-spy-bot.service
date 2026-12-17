@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=jobspy
 Group=jobspy
+UMask=0077
 WorkingDirectory=/var/lib/job-spy-bot
 ExecStart=/opt/job-spy-bot/.venv/bin/python -m jobspybot --env /etc/job-spy-bot/env run
 Restart=on-failure

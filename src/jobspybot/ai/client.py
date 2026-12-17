@@ -17,6 +17,8 @@ from typing import Any
 
 import httpx
 
+from jobspybot.http import retry_delay
+
 log = logging.getLogger(__name__)
 
 
@@ -27,6 +29,18 @@ class LLMError(Exception):
         self.status = status
         #: сколько секунд провайдер просит подождать (заголовок Retry-After)
         self.retry_after = retry_after
+
+
+class UnusableReply(LLMError):
+    """Провайдер ответил, но результат нельзя использовать. Токены уже израсходованы."""
+
+    def __init__(self, tokens: int, reason: str) -> None:
+        super().__init__(reason, status=200)
+        self.tokens = tokens
+
+
+class BudgetExhausted(LLMError):
+    """Предыдущая попытка исчерпала бюджет до переключения провайдера."""
 
 
 @dataclass(slots=True)
@@ -69,6 +83,8 @@ class LLMClient:
         json_mode: bool = False,
         temperature: float = 0.2,
         model: str | None = None,
+        validate: Callable[[str], bool] | None = None,
+        charge: Callable[[int], None] | None = None,
     ) -> LLMReply:
         payload: dict[str, Any] = {
             "model": model or self.model,
@@ -92,15 +108,36 @@ class LLMClient:
                 data = await self._post(payload)
         if data is None:
             raise LLMError("bad request")
+        if not isinstance(data, dict):
+            raise UnusableReply(0, "некорректный формат ответа")
+        usage = data.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+
+        def count(key: str) -> int:
+            value = usage.get(key)
+            return value if type(value) is int and 0 < value < 2**31 else 0
+
+        tokens = count("total_tokens") or count("prompt_tokens") + count("completion_tokens")
+        if charge and tokens:
+            charge(tokens)
         try:
-            text = data["choices"][0]["message"]["content"] or ""
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError(f"unexpected response: {str(data)[:200]}") from exc
-        usage = data.get("usage") or {}
-        tokens = usage.get("total_tokens") or (
-            (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
-        )
-        return LLMReply(text=text.strip(), tokens=int(tokens))
+            raise UnusableReply(tokens, "нет текста в ответе") from exc
+        if not isinstance(text, str) or not text.strip():
+            finish = choice.get("finish_reason")
+            reason = finish if finish in ("length", "stop", "content_filter", "error") else "other"
+            raise UnusableReply(tokens, f"пустой ответ (finish_reason={reason})")
+        text = text.strip()
+        if json_mode and validate is None:
+            try:
+                parse_json(text)
+            except LLMError as exc:
+                raise UnusableReply(tokens, "непригодный JSON") from exc
+        if validate is not None and not validate(text):
+            raise UnusableReply(tokens, "непригодный формат ответа")
+        return LLMReply(text=text, tokens=tokens)
 
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         delay = 2.0
@@ -111,20 +148,29 @@ class LLMClient:
             except httpx.HTTPError as exc:
                 if attempt == last:
                     # у таймаутов str(exc) пустой — без имени класса в логе «network: »
-                    raise LLMError(f"network: {type(exc).__name__} {exc}".rstrip()) from exc
+                    raise LLMError(f"network: {type(exc).__name__}") from exc
             else:
                 if resp.status_code == 200:
                     try:
                         return resp.json()
                     except ValueError as exc:
-                        raise LLMError(f"not JSON: {resp.text[:200]}", status=200) from exc
+                        raise UnusableReply(0, "не JSON в ответе провайдера") from exc
                 if resp.status_code == 400 and "response_format" in payload:
                     return None
-                if resp.status_code not in (429, 500, 502, 503, 504) or attempt == last:
+                if (
+                    resp.status_code not in (500, 502, 503, 504)
+                    or "Retry-After" in resp.headers
+                    or attempt == last
+                ):
                     raise LLMError(
-                        f"HTTP {resp.status_code}: {resp.text[:300]}",
+                        f"HTTP {resp.status_code}"
+                        + (
+                            " quota"
+                            if any(w in resp.text[:300].lower() for w in _LONG_LIMIT)
+                            else ""
+                        ),
                         status=resp.status_code,
-                        retry_after=_retry_after(resp),
+                        retry_after=retry_delay(resp.headers.get("Retry-After", "")),
                     )
             await asyncio.sleep(delay)
             delay *= 2
@@ -132,13 +178,6 @@ class LLMClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-
-def _retry_after(resp: httpx.Response) -> float:
-    try:
-        return max(0.0, float(resp.headers.get("retry-after", "0")))
-    except ValueError:
-        return 0.0
 
 
 #: признаки того, что кончился дневной лимит или деньги, а не минутный лимит
@@ -151,10 +190,10 @@ def cooldown_for(exc: LLMError) -> float:
     if exc.status == 429:
         if any(w in text for w in _LONG_LIMIT):
             return max(exc.retry_after, 30 * 60)
-        return min(max(exc.retry_after, 60), 30 * 60)
+        return max(exc.retry_after, 60)
     if exc.status in (401, 402, 403, 404):
-        return 60 * 60  # ключ, деньги, доступ из страны, нет модели — само не пройдёт
-    return 60  # сеть, 5xx, мусор в ответе
+        return max(exc.retry_after, 60 * 60)  # ключ, доступ, модель
+    return max(exc.retry_after, 60)  # сеть, 5xx, мусор в ответе
 
 
 @dataclass(slots=True)
@@ -166,6 +205,8 @@ class Route:
     model: str
     ok: int = 0
     failed: int = 0
+    unusable: int = 0
+    unusable_tokens: int = 0
     tokens: int = 0
     last_error: str = ""
     resting_until: float = 0.0
@@ -175,8 +216,7 @@ class LLMRouter:
     """Цепочка провайдеров: бесплатные по очереди, платный — последним.
 
     Провайдер, упёршийся в лимит или ошибку, откладывается (`cooldown_for`), и следующие
-    запросы сразу идут к следующему. Последний в цепочке не откладывается никогда — это
-    страховка: к нему обращаются всегда, когда остальные не смогли.
+    запросы идут к следующему. Явный Retry-After и HTTP 429 соблюдаем даже для последнего.
     """
 
     def __init__(
@@ -191,22 +231,47 @@ class LLMRouter:
     def model(self) -> str:
         return " → ".join(f"{r.name}:{r.model}" for r in self.routes)
 
-    async def chat(self, system: str, user: str, **kw: Any) -> LLMReply:
+    async def chat(
+        self,
+        system: str,
+        user: str,
+        *,
+        can_spend: Callable[[], bool] | None = None,
+        can_pay: Callable[[], bool] | None = None,
+        charge_paid: Callable[[int], None] | None = None,
+        **kw: Any,
+    ) -> LLMReply:
         kw.pop("model", None)
         last_exc: LLMError | None = None
         for i, route in enumerate(self.routes):
             is_last = i == len(self.routes) - 1
-            if route.resting_until > self._clock() and not is_last:
+            if route.resting_until > self._clock():
                 continue
+            if can_spend and not can_spend():
+                raise BudgetExhausted("лимит ИИ исчерпан")
+            paid = route.name in {"paid", "paid-fallback"}
+            if paid and can_pay and not can_pay():
+                raise BudgetExhausted("лимит платной модели исчерпан")
             try:
                 reply = await route.client.chat(system, user, model=route.model, **kw)
             except LLMError as exc:
                 route.failed += 1
+                if isinstance(exc, UnusableReply):
+                    if paid and charge_paid and exc.tokens:
+                        charge_paid(exc.tokens)
+                    route.unusable += 1
+                    route.unusable_tokens += exc.tokens
+                    route.tokens += exc.tokens
                 route.last_error = str(exc)[:300]
                 last_exc = exc
-                if not is_last:
+                if not is_last or exc.status == 429 or exc.retry_after:
                     pause = cooldown_for(exc)
                     route.resting_until = self._clock() + pause
+                    if exc.status == 429 or exc.retry_after:
+                        # Модели одной учётной записи разделяют лимит провайдера.
+                        for other in self.routes:
+                            if other.client is route.client:
+                                other.resting_until = max(other.resting_until, route.resting_until)
                     log.warning(
                         "ИИ %s не ответил (%s) — отложен на %d мин",
                         route.name,
@@ -214,11 +279,14 @@ class LLMRouter:
                         max(1, int(pause // 60)),
                     )
                 continue
+            if paid and charge_paid and reply.tokens:
+                charge_paid(reply.tokens)
             route.ok += 1
             route.tokens += reply.tokens
             reply.provider = route.name
             return reply
-        assert last_exc is not None
+        if last_exc is None:
+            raise LLMError("все провайдеры временно на паузе")
         raise last_exc
 
     def status(self) -> list[dict[str, Any]]:
@@ -229,6 +297,8 @@ class LLMRouter:
                 "model": r.model,
                 "ok": r.ok,
                 "failed": r.failed,
+                "unusable": r.unusable,
+                "unusable_tokens": r.unusable_tokens,
                 "tokens": r.tokens,
                 "resting_s": max(0, int(r.resting_until - now)),
                 "last_error": r.last_error,
@@ -252,7 +322,7 @@ def parse_json(text: str) -> dict[str, Any]:
     text = _FENCE.sub("", text.strip())
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
-        raise LLMError(f"no JSON in reply: {text[:200]}")
+        raise LLMError("no JSON in reply")
     try:
         data = json.loads(text[start : end + 1])
     except json.JSONDecodeError as exc:

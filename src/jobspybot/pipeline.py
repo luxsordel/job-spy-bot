@@ -16,11 +16,15 @@ from jobspybot import notify
 from jobspybot.ai.service import Analysis
 from jobspybot.billing import Billing
 from jobspybot.config import Settings
+from jobspybot.creative import CREATIVE, creative_match, creative_roles, search_terms
 from jobspybot.db import Database, User
 from jobspybot.filters import check, local_score
+from jobspybot.http import HttpError
 from jobspybot.models import Vacancy
 from jobspybot.relevance import Fit, mismatch_reason, role_fit, user_families
 from jobspybot.sources import Source, SourceUnavailable
+from jobspybot.sources.base import FeedSource, matches_query
+from jobspybot.sources.boards import BoardFeed
 
 log = logging.getLogger(__name__)
 # поиск по площадкам — отдельный раздел живого лога в админке
@@ -70,9 +74,12 @@ class SourceStatus:
 
     checked_at: datetime | None = None
     last_count: int = 0
+    feed_size: int | None = None
+    not_modified: int = 0
     found_at: datetime | None = None  # когда последний раз нашлась хоть одна вакансия
     error: str = ""
     error_at: datetime | None = None
+    retry_at: datetime | None = None
 
 
 Alert = Callable[[str, str, float | None], object]
@@ -94,8 +101,14 @@ class Pipeline:
         self.settings = settings
         self.evaluator = evaluator
         self.billing = billing
-        self._backoff: dict[str, float] = {}
         self.status: dict[str, SourceStatus] = {name: SourceStatus() for name in sources}
+        for name, status in self.status.items():
+            raw = self.db.get_meta(f"retry:{name}")
+            if raw:
+                with contextlib.suppress(ValueError):
+                    retry_at = datetime.fromisoformat(raw)
+                    if retry_at.tzinfo and retry_at > datetime.now(UTC):
+                        status.retry_at = retry_at
         self.cycle_started: datetime | None = None  # не None, пока идёт цикл
         self.started_at = datetime.now(UTC)
         #: оповещение админу: (ключ, текст, пауза между повторами в секундах)
@@ -135,18 +148,18 @@ class Pipeline:
             for name in user.filters.sources or self.sources:
                 if name in self.sources:
                     for q in self.queries(user):
-                        plan[name].add(q.strip().lower())
+                        plan[name].update(search_terms(q.strip().lower(), name))
         return plan
 
     async def _fetch_source(
         self, name: str, queries: set[str], stats: CycleStats
     ) -> dict[str, list[Vacancy]]:
-        pause = self._backoff.get(name, 0) - time.monotonic()
-        if pause > 0:
-            src_log.info("%s: пропуск, пауза после ошибки ещё %d мин", name, pause // 60 + 1)
-            return {}
         source = self.sources[name]
         status = self.status.setdefault(name, SourceStatus())
+        if status.retry_at and self.clock() < status.retry_at:
+            src_log.info("%s: пауза до %s", name, status.retry_at)
+            return {}
+        delay = 0.0
         result: dict[str, list[Vacancy]] = {}
         for query in sorted(queries):
             started = time.monotonic()
@@ -159,23 +172,44 @@ class Pipeline:
                     len(result[query]),
                     time.monotonic() - started,
                 )
-            except SourceUnavailable as exc:
-                log.warning("%s unavailable: %s", name, exc)
-                stats.errors[name] = str(exc)
-                self._backoff[name] = time.monotonic() + UNAVAILABLE_BACKOFF
-                break
             except Exception as exc:
-                log.warning("%s search %r failed: %r", name, query, exc)
-                stats.errors[name] = repr(exc)
-                self._backoff[name] = time.monotonic() + ERROR_BACKOFF
+                cause = exc.__cause__ if isinstance(exc, SourceUnavailable) else exc
+                delay = UNAVAILABLE_BACKOFF if isinstance(exc, SourceUnavailable) else ERROR_BACKOFF
+                if isinstance(cause, HttpError):
+                    if cause.status == 410:
+                        delay = 24 * 3600
+                    elif cause.status in (401, 403):
+                        delay = UNAVAILABLE_BACKOFF
+                    delay = max(delay, cause.retry_after)
+                detail = (
+                    str(exc)
+                    if isinstance(exc, (SourceUnavailable, HttpError))
+                    else type(exc).__name__
+                )
+                log.warning("%s: %s, пауза %.0f с", name, detail, delay)
+                stats.errors[name] = detail
                 break
-        now = datetime.now(UTC)
+        if isinstance(source, FeedSource) and result:
+            status.feed_size = source.feed_size
+            status.not_modified = source.not_modified
+            if source.partial_errors:
+                details = ", ".join(f"{k}: {v}" for k, v in source.partial_errors.items())
+                stats.errors[name] = f"Частично недоступно — {details}"[:300]
+                delay = max(delay, source.retry_until - time.monotonic())
+        now = self.clock()
+        if delay or status.retry_at:
+            status.retry_at = now + timedelta(seconds=delay) if delay else None
+            self.db.set_meta(
+                f"retry:{name}", status.retry_at.isoformat() if status.retry_at else ""
+            )
         status.checked_at = now
         status.last_count = sum(len(v) for v in result.values())
-        if status.last_count:
+        if status.last_count or (result and status.feed_size):
             status.found_at = now
         if name in stats.errors:
             status.error, status.error_at = stats.errors[name][:300], now
+        else:
+            status.error, status.error_at = "", None
         return result
 
     def check_silence(self, names: list[str], now: datetime | None = None) -> list[str]:
@@ -235,10 +269,15 @@ class Pipeline:
         """
         f = user.filters
         names = set(f.sources or self.sources)
-        queries = {q.strip().lower() for q in self.queries(user)}
+        queries = {
+            (name, term)
+            for name in names
+            for q in self.queries(user)
+            for term in search_terms(q.strip().lower(), name)
+        }
         pool: dict[str, Vacancy] = {}
         for (name, query), vacancies in found.items():
-            if name in names and query in queries:
+            if (name, query) in queries:
                 for v in vacancies:
                     pool.setdefault(v.uid, v)
 
@@ -249,25 +288,45 @@ class Pipeline:
             skill_sets.append(f.skills)
 
         wanted = self.wanted_roles(user)
+        art_ai = bool(wanted & CREATIVE and self.evaluator and self.evaluator.is_ready(user))
         passed: list[tuple[int, Vacancy, Fit]] = []
-        seen_fp: set[str] = set()
+        rejected: list[tuple[Vacancy, str, int]] = []
+        waiting = self.db.pending_ai_retries(user.id) if self.evaluator else set()
+        reconsider = {
+            v.uid
+            for v in pool.values()
+            if art_ai
+            and f.min_local_score <= 33
+            and creative_match(wanted, creative_roles(v.title))
+        }
+        known = self.db.known_uids(user.id, pool.values(), reconsider=reconsider)
+        now = self.clock()
         for v in pool.values():
-            if v.fingerprint in seen_fp or self.db.is_known(user.id, v):
+            if v.uid in waiting:
                 continue
-            seen_fp.add(v.fingerprint)
-            reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days)
-            fit = role_fit(v.title, wanted)
-            if reason is None and fit is Fit.MISMATCH:
-                reason = mismatch_reason(v.title, wanted)
-            score = max((local_score(v, s) for s in skill_sets), default=local_score(v, []))
-            if reason is None and skill_sets and score < f.min_local_score:
-                reason = f"мало совпадений навыков ({score})"
+            if v.uid in known:
+                continue
+            reason = check(v, f, max_age_days=self.settings.max_vacancy_age_days, now=now)
             if reason:
-                self.db.record(user.id, v, "filtered", reason, score)
-                stats.filtered += 1
+                rejected.append((v, reason, 0))
+                continue
+            fit = role_fit(v.title, wanted)
+            if fit is Fit.MISMATCH:
+                rejected.append((v, mismatch_reason(v.title, wanted), 0))
+                continue
+            score = max((local_score(v, s) for s in skill_sets), default=50)
+            if art_ai and fit == Fit.MATCH and creative_match(wanted, creative_roles(v.title)):
+                # При точной творческой роли краткое объявление без названий программ
+                # заслуживает проверки ИИ. Сохраняем более строгий пользовательский порог.
+                score = max(score, 33)
+            if skill_sets and score < f.min_local_score:
+                reason = f"мало совпадений навыков ({score})"
+                rejected.append((v, reason, score))
                 continue
             passed.append((score, v, fit))
 
+        self.db.record_filtered(user.id, rejected)
+        stats.filtered += len(rejected)
         # явное совпадение роли — первым, потом по навыкам и свежести
         passed.sort(
             key=lambda c: (
@@ -277,8 +336,60 @@ class Pipeline:
             ),
             reverse=True,
         )
-        # остальные не записываются — дойдут в следующих циклах
-        return passed[:MAX_SEND_PER_CYCLE]
+        # У копий различаются локации и даты. Сначала проверяем каждую, затем
+        # оставляем лучшее совпадение, независимо от порядка опроса площадок.
+        unique = {}
+        for item in passed:
+            unique.setdefault(item[1].fingerprint, item)
+            if len(unique) >= MAX_SEND_PER_CYCLE:
+                break
+        return list(unique.values())
+
+    async def send_older(self, user: User) -> bool:
+        """Одна более ранняя творческая вакансия по кнопке, без опроса площадок и ИИ."""
+        if self.billing and self.billing.remaining_today(user) == 0:
+            return False
+        queries = [q for q in self.queries(user) if creative_roles(q)]
+        if not queries:
+            return False
+        roles = user_families(queries)
+        now = self.clock()
+        cutoff = now - timedelta(days=self.settings.max_vacancy_age_days)
+        skills = [r.skills for r in self.db.get_resumes(user.id) if r.skills]
+        f = user.filters
+        if f.skills:
+            skills.append(f.skills)
+        picks = []
+        for name in f.sources or self.sources:
+            source = self.sources.get(name)
+            if not isinstance(source, BoardFeed):
+                continue
+            for v in source.cached_jobs():
+                if not v.published_at or v.published_at >= cutoff:
+                    continue
+                if check(v, f, max_age_days=45, now=now):
+                    continue
+                if not any(matches_query(q, v.title) for q in queries):
+                    continue
+                if role_fit(v.title, roles) is not Fit.MATCH:
+                    continue
+                score = max((local_score(v, s) for s in skills), default=50)
+                if max(score, 33) >= f.min_local_score:
+                    picks.append((score, v))
+        known = self.db.known_uids(user.id, (v for _, v in picks), reconsider=set(), older=True)
+        picks.sort(key=lambda entry: (entry[0], entry[1].published_at), reverse=True)
+        for score, v in picks:
+            if v.uid in known:
+                continue
+            self.db.save_vacancies([v])
+            return await self.deliver(
+                user,
+                v,
+                score,
+                "По твоему запросу · без оценки ИИ. Проверь, ещё ли открыт набор.",
+                on_demand=True,
+            )
+        return False
 
     # --- рассылка ------------------------------------------------------------
 
@@ -290,8 +401,14 @@ class Pipeline:
         extra: str = "",
         ai_score: int | None = None,
         stats: CycleStats | None = None,
+        *,
+        on_demand: bool = False,
     ) -> bool:
-        if notify.hold(user.filters, self.clock()):
+        # Пока ожидали ИИ, человек мог получить последнюю карточку по кнопке.
+        # Между этой проверкой и записью pending/queued нет передачи управления.
+        if self.billing and self.billing.remaining_today(user) == 0:
+            return False
+        if not on_demand and notify.hold(user.filters, self.clock()):
             # тихие часы или дайджест: отложить; оценка ИИ хранится в reason
             self.db.record(
                 user.id, vacancy, "queued", extra, ai_score if ai_score is not None else score
@@ -299,7 +416,9 @@ class Pipeline:
             if stats is not None:
                 stats.queued += 1
             return False
-        self.db.record(user.id, vacancy, "pending", score=score)
+        self.db.record(
+            user.id, vacancy, "pending", score=ai_score if ai_score is not None else score
+        )
         delivery_id = self.db.delivery_id(user.id, vacancy.uid)
         assert delivery_id is not None
         try:
@@ -327,6 +446,7 @@ class Pipeline:
         if use_ai:
             # дорогой этап — только лучшие по локальному баллу, остальные подождут
             candidates = candidates[: self.settings.ai.max_per_cycle]
+        invalid_in_row = 0
         for i, (score, vacancy, _fit) in enumerate(candidates):
             extra = ""
             ai_score: int | None = None
@@ -334,29 +454,27 @@ class Pipeline:
                 assert self.evaluator is not None
                 analysis = await self.evaluator.evaluate(user, vacancy)
                 if analysis is None:
-                    # ИИ не смог оценить (кончился лимит, сбой провайдера). Без оценки не шлём
-                    # ничего — даже «подходящее по названию»: по одному названию приходило
-                    # совсем не то. Вакансии не записаны и дождутся, когда ИИ снова заработает;
-                    # остальных в этом цикле не трогаем — сбой у них был бы тот же.
+                    # Одна неразобранная вакансия не должна задерживать соседние.
+                    # При повторном сбое подряд, исчерпании бюджета или общем
+                    # отказе цепочки останавливаемся, сохраняя остаток на потом.
+                    if self.db.ai_retry_pending(user.id, vacancy.uid):
+                        invalid_in_row += 1
+                        if invalid_in_row < 2:
+                            stats.ai_deferred += 1
+                            continue
                     stats.ai_deferred += len(candidates) - i
                     await self._ai_unavailable(user)
                     break
-                if analysis is not None:
-                    stats.ai_calls += 1
-                    if analysis.score < user.filters.ai_threshold or analysis.by == "no":
-                        self.db.record(
-                            user.id, vacancy, "ai_rejected", analysis.verdict, analysis.score
-                        )
-                        stats.ai_rejected += 1
-                        log.info(
-                            "ИИ отклонил для %s: «%s» (%d)",
-                            who(user),
-                            vacancy.title[:80],
-                            analysis.score,
-                        )
-                        continue
-                    extra = analysis.render()
-                    ai_score = analysis.score
+                invalid_in_row = 0
+                stats.ai_calls += 1
+                if analysis.score < user.filters.ai_threshold or analysis.by == "no":
+                    self.db.record(
+                        user.id, vacancy, "ai_rejected", analysis.verdict, analysis.score
+                    )
+                    stats.ai_rejected += 1
+                    continue
+                extra = analysis.render()
+                ai_score = analysis.score
             if await self.deliver(user, vacancy, score, extra, ai_score, stats):
                 stats.sent += 1
                 log.info(

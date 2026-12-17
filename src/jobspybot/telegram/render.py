@@ -14,6 +14,7 @@ from datetime import datetime
 from html import escape
 
 from jobspybot.billing import FREE, PRO, Plan
+from jobspybot.creative import SPECIALTIES, creative_roles
 from jobspybot.filters import COUNTRIES, LEVEL_TITLES, UserFilters
 from jobspybot.market import Range, country_title
 from jobspybot.models import Level, Vacancy
@@ -117,6 +118,7 @@ DIRECTIONS: dict[str, tuple[str, str]] = {
     "an": ("Аналитик", "системный аналитик"),
     "pm": ("Project / Product", "project manager"),
     "ux": ("UI/UX дизайн", "ui ux designer"),
+    **{key: (label, query) for key, (label, query, _) in SPECIALTIES.items()},
 }
 LEVEL_BUTTONS = {
     Level.INTERN.value: "Стажёр",
@@ -197,9 +199,8 @@ def welcome(name: str, trial_days: int) -> str:
         f"<b>{hello}</b>\n"
         f"Я {BRAND} — ищу работу, пока ты занимаешься своими делами.\n\n"
         + card(
-            "• 15 сайтов и Telegram-каналов: Беларусь, Россия, Казахстан, Грузия, Польша "
-            "и удалёнка по миру",
-            "• ИИ читает каждую вакансию и оценивает шанс на оффер под твоё резюме",
+            "• Ищу вакансии на сайтах и карьерных страницах компаний, включая игровые студии",
+            "• Сравниваю требования с твоим опытом и навыками",
             "• Предупреждаю, если вакансия закрыта для граждан РБ",
             "• Подбираю лучшее резюме и пишу сопроводительное письмо",
         )
@@ -230,10 +231,13 @@ def search_summary(
         salary += ", без вилки — скрывать"
     queries = f.queries
     over = len(queries) - plan.max_queries
-    q_line = field("Направления", _list(queries[: plan.max_queries], "не заданы"))
+    active = queries[: plan.max_queries]
+    q_line = field("Направления", _list(active, "не заданы"))
     if over > 0:
         q_line += f" <i>(+{over} — в Pro)</i>"
     status = "⚪ На паузе" if paused else f"🟢 Активен · проверяю каждые {_every(check_every_min)}"
+    if not set(sources).intersection(available_sources):
+        status = "⚠️ Выбранные площадки недоступны. Выбери другие для поиска."
     return "\n".join(
         [
             "<b>Поиск</b>",
@@ -241,6 +245,9 @@ def search_summary(
             "",
             card(
                 q_line,
+                "Учитываю русские и английские названия. 2D и 3D выбираются отдельно."
+                if any(creative_roles(q) for q in active)
+                else "",
                 field("Уровень", escape(levels)),
                 field("Страны", escape(countries)),
                 field("Только удалёнка", "да" if f.remote_only else "нет"),
@@ -251,7 +258,7 @@ def search_summary(
             card(
                 field(
                     "Площадки",
-                    f"{len([s for s in sources if s in REGISTRY])} из {len(available_sources)}",
+                    f"{len(set(sources) & set(available_sources))} из {len(available_sources)}",
                 ),
                 field("Резюме", str(resumes) if resumes else "нет"),
                 field("Порог ИИ", f"{f.ai_threshold}/100"),
@@ -415,7 +422,7 @@ def plan_screen(
 HELP = f"""<b>{BRAND}</b> — личный агент по поиску работы.
 
 <b>Как это работает</b>
-1. Каждые полчаса проверяю 15 сайтов и Telegram-каналы по твоим направлениям
+1. Проверяю сайты вакансий и карьерные страницы компаний по твоим направлениям
 2. Бесплатно отсеиваю лишнее: уровень, страну, стоп-слова, чужой стек
 3. ИИ читает остальное и ставит балл под твоё резюме
 4. Присылаю только то, где есть шанс. «Отклик» — лучшее резюме и письмо
@@ -431,6 +438,8 @@ HELP = f"""<b>{BRAND}</b> — личный агент по поиску рабо
 
 <b>Подсказки</b>
 • Пришли PDF — сам заполню профиль и настрою поиск
+• Для художников в направлениях есть «Анимация и иллюстрация»
+• В разделе «Поиск» для этих направлений можно посмотреть вакансии за 45 дней
 • Можно несколько резюме под разные роли — выберу лучшее под каждую вакансию
 • Можно просто написать: <i>хочу только удалёнку от 1500$</i>
 • 👎 под вакансией — скрыть, «+ В отклики» — записать в трекер откликов
@@ -523,8 +532,7 @@ def terms_text(price_stars: int, trial_days: int, support: str = "") -> str:
         "",
         "<b>Важно</b>",
         card(
-            "• Вакансии берутся с открытых сайтов и каналов — за их содержание "
-            "отвечает работодатель",
+            "• Вакансии берутся с открытых сайтов — за их содержание отвечает работодатель",
             "• ИИ-оценка — подсказка, а не гарантия ответа или оффера",
             "• Сервис может меняться; о важных изменениях условий предупредим заранее",
         ),

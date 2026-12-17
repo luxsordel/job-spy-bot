@@ -1,0 +1,21 @@
+{
+  "jobicy": {"jobs": [
+    {"id": "101", "url": "https://jobicy.com/jobs/101-test", "jobTitle": "2D Animator &amp; Artist", "companyName": "Animation LLC", "jobIndustry": ["Design and Multimedia"], "jobGeo": "USA", "jobLevel": "Midlevel", "salaryMin": 36000, "salaryMax": 48000, "salaryPeriod": "yearly", "salaryCurrency": "USD", "pubDate": "2026-12-17T11:40:40+00:00", "jobDescription": "<p>Use TVPaint</p>"},
+    {"id":"102", "url":"https://jobicy.com/jobs/102", "jobTitle":"Closed", "expiryDate":"2020-01-02T00:00:00Z"},
+    {"id":"103", "url":"http://example.test/a", "jobTitle":"Invalid"}
+  ]},
+  "greenhouse": {"jobs":[
+    {"id":123, "absolute_url":"https://job-boards.eu.greenhouse.io/studio/jobs/123", "title":"2D Animator", "company_name":"Sample Studio", "location":{"name":"Remote - Poland"}, "first_published":"2026-11-02T14:00:00-05:00","updated_at":"2026-12-16T04:11:23+00:00"},
+    {"id":124, "absolute_url":"https://example.test/jobs/124", "title":"Developer", "location":{"name":"Tbilisi"}, "updated_at":"2026-12-16T04:11:23+00:00"},
+    {"id":125, "absolute_url":"https://example.test/jobs/125", "title":"Closed", "application_deadline":"2020-03-04T00:00:00+00:00"}
+  ]},
+  "lever": [
+    {"id":"one","text":"Character Artist", "hostedUrl":"https://jobs.lever.co/easybrain/one", "workplaceType":"hybrid", "country":"PL","categories":{"location":"Warsaw"},"createdAt":1666961202409,"descriptionPlain":"Draw heroes.", "lists":[{"text":"Requirements","content":"<li>Photoshop</li>"}]},
+    {"id":"two","text":"2D Animator", "hostedUrl":"https://jobs.lever.co/easybrain/two", "workplaceType":"remote","country":"US","categories":{"location":"United States"},"createdAt":0}
+  ],
+  "ashby": {"jobs":[
+    {"id":"job-a", "isListed":true,"title":"2D Artist", "descriptionPlain":"Paint characters.", "location":"European Union", "isRemote":true,"workplaceType":"Remote", "publishedAt":"2026-10-19T13:45:00Z", "jobUrl":"https://jobs.ashbyhq.com/playson/job-a"},
+    {"id":"hidden","isListed":false,"title":"Private","jobUrl":"https://example.test/hidden"},
+    {"id":"missing","title":"Unknown","jobUrl":"https://example.test/unknown"}
+  ]}
+}

@@ -147,3 +147,27 @@ def test_inactive_users_are_purged(db):
     assert db.get_resumes(2) and db.get_resumes(4)
     assert db.get_user(3).banned  # бан переживает удаление данных
     assert db.purge_inactive(180) == []  # повторно ничего не удаляется
+
+
+def test_save_existing_vacancies_skips_serialization_and_batches_known_ids(db, monkeypatch):
+    many = [Vacancy("a", str(i), f"Position {i}", "https://example.test/") for i in range(1100)]
+    db.save_vacancies(many)
+    statements = []
+    db.conn.set_trace_callback(lambda sql: statements.append(sql[:18]))
+
+    def should_not_serialize(_):
+        pytest.fail("known vacancies should not be serialized again")
+
+    monkeypatch.setattr(Vacancy, "to_dict", should_not_serialize)
+    assert db.save_vacancies(many) == set()
+    assert len(statements) < 12
+
+
+def test_repeated_delivery_status_is_not_an_additional_vacancy(db):
+    db.ensure_user(1)
+    v = Vacancy("a", "1", "Position", "https://example.test")
+    db.record(1, v, "queued")
+    earlier = "2024-01-01T00:00:00+00:00"
+    db.conn.execute("UPDATE deliveries SET created_at=?", (earlier,))
+    db.record(1, v, "sent")
+    assert db.conn.execute("select created_at from deliveries").fetchone()[0] == earlier

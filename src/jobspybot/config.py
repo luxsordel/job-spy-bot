@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from jobspybot import __version__
+from jobspybot.private_files import private_tmp
 
 USER_AGENT = f"job-spy-bot/{__version__} (+https://github.com/luxsordel/job-spy-bot)"
 
@@ -117,6 +118,7 @@ EDITABLE_KEYS = (
     "AI_MAX_DESCRIPTION_CHARS",
     "AI_MAX_PER_CYCLE",
     "AI_DAILY_TOKENS_TOTAL",
+    "AI_DAILY_PAID_TOKENS",
     "AI_PRO_RESERVE_PCT",
     "AI_FALLBACK_MODEL",
     "AI_FREE_ORDER",
@@ -149,12 +151,12 @@ def save_overrides(path: Path, changes: Mapping[str, str]) -> dict[str, str]:
             current[key] = value
         else:
             current.pop(key, None)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     body = "# Правки из веб-админки. Перекрывают .env, но не переменные окружения.\n"
     body += "".join(f'{k}="{v}"\n' for k, v in sorted(current.items()))
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(body, encoding="utf-8")
-    tmp.replace(path)
+    with private_tmp(path.parent, ".tmp") as tmp:
+        tmp.write_text(body, encoding="utf-8")
+        tmp.replace(path)
     return current
 
 
@@ -172,8 +174,12 @@ def _csv(env: Mapping[str, str], key: str) -> list[str]:
     return [p.strip() for p in env.get(key, "").split(",") if p.strip()]
 
 
-#: открытые Telegram-каналы с вакансиями, проверенные 2026-11-20: отдают веб-превью t.me/s/
+#: Справочник для перехода вручную. Бот не загружает публикации каналов.
 DEFAULT_TG_CHANNELS = (
+    "artisthh",
+    "artistsvacancies",
+    "rabota_v_gamedeve",
+    "job_2dfa",
     "geekjobs",
     "forproducts",
     "jobforjunior",
@@ -225,6 +231,7 @@ class AISettings:
     max_per_cycle: int = 10
     #: общий дневной бюджет токенов на весь бот (0 — без общего лимита)
     daily_tokens_total: int = 0
+    daily_paid_tokens: int = 0
     #: последние N % общего бюджета — только для Pro
     pro_reserve_pct: int = 20
     #: запасная модель, если основная не отвечает (пусто — нет)
@@ -352,6 +359,7 @@ class Settings:
                 max_description_chars=_int(env, "AI_MAX_DESCRIPTION_CHARS", 2_500),
                 max_per_cycle=_int(env, "AI_MAX_PER_CYCLE", 10),
                 daily_tokens_total=_int(env, "AI_DAILY_TOKENS_TOTAL", 0),
+                daily_paid_tokens=_int(env, "AI_DAILY_PAID_TOKENS", 0),
                 pro_reserve_pct=_int(env, "AI_PRO_RESERVE_PCT", 20),
                 fallback_model=env.get("AI_FALLBACK_MODEL", "").strip(),
                 free=_free_ai(env),
@@ -386,6 +394,8 @@ class Settings:
             raise ConfigError("ACCESS_MODE — invite или open")
         if not 0 <= settings.ai.pro_reserve_pct <= 100:
             raise ConfigError("AI_PRO_RESERVE_PCT — от 0 до 100")
+        if settings.ai.daily_paid_tokens < 0:
+            raise ConfigError("AI_DAILY_PAID_TOKENS не может быть отрицательным")
         if settings.ai.daily_tokens_total < 0:
             raise ConfigError("AI_DAILY_TOKENS_TOTAL не может быть отрицательным")
         if not 0 <= settings.backup.hour_utc <= 23:

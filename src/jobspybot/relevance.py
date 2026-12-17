@@ -16,6 +16,8 @@ from collections.abc import Iterable
 from enum import StrEnum
 from functools import lru_cache
 
+from jobspybot.creative import CREATIVE, SPECIALTIES, creative_match, creative_roles, excluded_title
+
 #: ключевые слова названий. Короткие (≤3 символов) и помеченные «!» — только целым словом,
 #: остальные — как начало слова («тестиров» → тестировщик, тестирование)
 ROLE_FAMILIES: dict[str, tuple[str, ...]] = {
@@ -114,7 +116,7 @@ ROLE_FAMILIES: dict[str, tuple[str, ...]] = {
         "delivery manager",
         "product owner",
     ),
-    "design": ("designer", "дизайнер", "ux", "ui", "ui/ux", "ux/ui", "motion!", "иллюстратор"),
+    "design": ("designer", "дизайнер", "ux", "ui", "ui/ux", "ux/ui", "motion!"),
     "sales": (
         "sales",
         "продаж",
@@ -195,6 +197,9 @@ TECH = frozenset(
 LANGS = frozenset({"python", "js", "java", "dotnet", "php", "go", "cpp", "1c"})
 
 FAMILY_TITLES = {
+    **{key: item[0] for key, item in SPECIALTIES.items()},
+    "artist": "художник",
+    "animation": "аниматор",
     "java": "Java/Kotlin",
     "dotnet": ".NET",
     "php": "PHP",
@@ -235,7 +240,8 @@ def _patterns() -> dict[str, re.Pattern[str]]:
 
 def families(text: str) -> set[str]:
     text = text.lower().replace("ё", "е")
-    return {name for name, pattern in _patterns().items() if pattern.search(text)}
+    found = {name for name, pattern in _patterns().items() if pattern.search(text)}
+    return found | creative_roles(text)
 
 
 def user_families(queries: Iterable[str], skills: Iterable[str] = ()) -> frozenset[str]:
@@ -247,7 +253,7 @@ def user_families(queries: Iterable[str], skills: Iterable[str] = ()) -> frozens
         return frozenset()
     for f in list(found):
         found |= RELATED.get(f, frozenset())
-    if not found & TECH:
+    if not found & (TECH | CREATIVE):
         # направления без языка и стека («разработчик») — уточняем их навыками. Если же стек
         # в направлениях назван, навыки его не расширяют: C++ и Java в резюме Python-бэкендера
         # тянули Java-, C++- и фронтенд-вакансии, и на их оценку уходил весь лимит ИИ
@@ -263,6 +269,15 @@ def role_fit(title: str, wanted: frozenset[str]) -> Fit:
     if not wanted:
         return Fit.UNKNOWN
     found = families(title)
+    if wanted & CREATIVE:
+        if excluded_title(title) and wanted <= CREATIVE:
+            return Fit.MISMATCH
+        if creative_match(wanted, found & CREATIVE):
+            if (found & {"sales", "pm", "hr", "support", "qa"}) - wanted:
+                return Fit.MISMATCH
+            return Fit.MATCH
+        if found & CREATIVE and wanted <= CREATIVE:
+            return Fit.MISMATCH
     if not found:
         return Fit.UNKNOWN
     specific = found - {"dev"}

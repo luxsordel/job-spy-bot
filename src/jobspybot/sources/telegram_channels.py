@@ -1,4 +1,6 @@
-"""Вакансии из открытых Telegram-каналов — через веб-превью `t.me/s/<канал>`.
+"""Исторический формат Telegram. Автосбор из веб-превью отключён.
+
+https://telegram.org/tos/content-licensing — в боте доступны ссылки на каналы.
 
 Без API и аккаунта: превью отдаёт ~20 последних постов канала. Все каналы читаются
 одним проходом раз в `feed_ttl`, запросы пользователей сопоставляются у нас.
@@ -137,7 +139,7 @@ class TelegramChannels(FeedSource):
 
     @classmethod
     def is_configured(cls, settings: Settings) -> bool:
-        return bool(settings.tg_channels)
+        return False
 
     async def fetch_feed(self) -> list[Vacancy]:
         result: list[Vacancy] = []

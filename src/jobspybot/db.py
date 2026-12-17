@@ -6,6 +6,7 @@ import json
 import secrets
 import sqlite3
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -86,6 +87,15 @@ CREATE TABLE IF NOT EXISTS ai_cache (
     result        TEXT NOT NULL,
     created_at    TEXT NOT NULL,
     PRIMARY KEY (vacancy_uid, profile_hash)
+);
+
+-- Пауза только для неразобранной пары пользователь/вакансия, переживает рестарт.
+CREATE TABLE IF NOT EXISTS ai_retries (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    vacancy_uid TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    retry_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, vacancy_uid)
 );
 
 CREATE TABLE IF NOT EXISTS ai_usage (
@@ -255,7 +265,10 @@ class Application:
 class Database:
     def __init__(self, path: str | Path) -> None:
         if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Существующие права и время изменения не трогаем.
+            with suppress(FileExistsError):
+                Path(path).touch(mode=0o600, exist_ok=False)
         self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -290,17 +303,41 @@ class Database:
 
     # --- вакансии ------------------------------------------------------------
 
+    @contextmanager
+    def _batch(self) -> Iterator[None]:
+        """Атомарная синхронная пачка, совместимая с autocommit и внешней транзакцией."""
+        self.conn.execute("SAVEPOINT batch")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK TO batch")
+            raise
+        finally:
+            self.conn.execute("RELEASE batch")
+
     def save_vacancies(self, vacancies: Iterable[Vacancy]) -> set[str]:
         """Сохраняет вакансии, возвращает uid тех, что встретились впервые."""
         now = utcnow().isoformat()
-        new: set[str] = set()
-        with self.conn:
-            for v in vacancies:
+        unique = {v.uid: v for v in vacancies}
+        ids = list(unique)
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            params = ",".join("?" for _ in batch)
+            for row in self.conn.execute(
+                f"SELECT uid FROM vacancies WHERE uid IN ({params})", batch
+            ):
+                unique.pop(row[0], None)
+        if not unique:
+            return set()
+
+        new = set()
+        with self._batch():
+            for uid, v in unique.items():
                 cur = self.conn.execute(
                     "INSERT OR IGNORE INTO vacancies(uid, source, fingerprint, data, first_seen)"
                     " VALUES (?, ?, ?, ?, ?)",
                     (
-                        v.uid,
+                        uid,
                         v.source,
                         v.fingerprint,
                         json.dumps(v.to_dict(), ensure_ascii=False),
@@ -308,7 +345,7 @@ class Database:
                     ),
                 )
                 if cur.rowcount:
-                    new.add(v.uid)
+                    new.add(uid)
         return new
 
     def get_vacancy(self, uid: str) -> Vacancy | None:
@@ -318,7 +355,7 @@ class Database:
         if not row:
             return None
         v = Vacancy.from_dict(json.loads(row["data"]))
-        v.description = row["description"]
+        v.description = row["description"] or v.description
         return v
 
     def vacancy_rows(self, days: int) -> Iterator[str]:
@@ -336,6 +373,7 @@ class Database:
     def purge_old(self, days: int = 30) -> int:
         cutoff = (utcnow() - timedelta(days=days)).isoformat()
         self.conn.execute("DELETE FROM ai_cache WHERE created_at < ?", (cutoff,))
+        self.conn.execute("DELETE FROM ai_retries WHERE retry_at < ?", (cutoff,))
         self.conn.execute("DELETE FROM ai_usage WHERE day < ?", (cutoff[:10],))
         self.conn.execute("DELETE FROM counters WHERE day < ?", (cutoff[:10],))
         self.conn.execute("DELETE FROM deliveries WHERE created_at < ?", (cutoff,))
@@ -480,6 +518,7 @@ class Database:
                 "deliveries",
                 "applications",
                 "ai_usage",
+                "ai_retries",
                 "counters",
             ):
                 self.conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
@@ -533,15 +572,63 @@ class Database:
 
     # --- доставки -------------------------------------------------------------
 
+    def known_uids(
+        self,
+        user_id: int,
+        vacancies: Iterable[Vacancy],
+        *,
+        reconsider: set[str],
+        older: bool = False,
+    ) -> set[str]:
+        """История пачками. В ручной подборке можно пересмотреть отказы по возрасту.
+
+        Уже доставленная, скрытая, ожидающая рассылки или отклонённая ИИ копия с
+        другой площадки по-прежнему блокирует повторную отправку.
+        """
+        items = list(vacancies)
+        known: set[str] = set()
+        for start in range(0, len(items), 400):
+            batch = items[start : start + 400]
+            params = ",".join("?" for _ in batch)
+            ids = [v.uid for v in batch]
+            fp = [v.fingerprint for v in batch]
+            rows = self.conn.execute(
+                f"SELECT vacancy_uid,status,reason FROM deliveries WHERE user_id=? "
+                f"AND vacancy_uid IN ({params})",
+                (user_id, *ids),
+            )
+            for uid, status, reason in rows:
+                if older and status == "filtered" and reason == "старая":
+                    continue
+                if (
+                    uid in reconsider
+                    and status == "filtered"
+                    and reason.startswith("мало совпадений навыков")
+                ):
+                    continue
+                known.add(uid)
+            copies = {
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT fingerprint FROM deliveries WHERE user_id=?"
+                    f" AND fingerprint IN ({params})"
+                    " AND status IN ('sent','liked','disliked','ai_rejected','queued','pending')",
+                    (user_id, *fp),
+                )
+            }
+            known.update(uid for uid, key in zip(ids, fp, strict=True) if key in copies)
+        return known
+
     def is_known(self, user_id: int, vacancy: Vacancy) -> bool:
         """Вакансия (или её копия с другой площадки) уже обработана для пользователя."""
-        row = self.conn.execute(
-            "SELECT 1 FROM deliveries WHERE user_id = ? AND (vacancy_uid = ? OR"
-            " (fingerprint = ? AND status IN ('sent', 'liked', 'disliked', 'ai_rejected')))"
-            " LIMIT 1",
-            (user_id, vacancy.uid, vacancy.fingerprint),
-        ).fetchone()
-        return row is not None
+        return vacancy.uid in self.known_uids(user_id, [vacancy], reconsider=set())
+
+    def record_filtered(self, user_id: int, rows: list[tuple[Vacancy, str, int]]) -> None:
+        """Одна транзакция на отсев пользователя без ожидания сети под блокировкой."""
+        if rows:
+            with self._batch():
+                for vacancy, reason, score in rows:
+                    self.record(user_id, vacancy, "filtered", reason, score)
 
     def record(
         self,
@@ -555,7 +642,9 @@ class Database:
             "INSERT INTO deliveries(user_id, vacancy_uid, fingerprint, status, reason, score,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(user_id, vacancy_uid) DO UPDATE SET status = excluded.status,"
-            " reason = excluded.reason, score = COALESCE(excluded.score, deliveries.score)",
+            " reason = excluded.reason, score = COALESCE(excluded.score, deliveries.score),"
+            " created_at = CASE WHEN deliveries.status='filtered' AND excluded.status!='filtered'"
+            " THEN excluded.created_at ELSE deliveries.created_at END",
             (
                 user_id,
                 vacancy.uid,
@@ -611,6 +700,25 @@ class Database:
             "UPDATE deliveries SET status = ? WHERE user_id = ? AND rowid = ?",
             (status, user_id, delivery_id),
         )
+
+    def filter_reasons(self, user_id: int, days: int = 7) -> list[tuple[str, int]]:
+        """Только категории, без названий компаний, стоп-слов и данных других людей."""
+        since = (utcnow() - timedelta(days=days)).isoformat()
+        rows = self.conn.execute(
+            "SELECT CASE "
+            "WHEN reason LIKE 'уровень %' THEN 'уровень' "
+            "WHEN reason LIKE 'мало совпадений%' THEN 'навыки' "
+            "WHEN reason LIKE 'страна %' OR reason LIKE 'удалёнка только%' THEN 'страна' "
+            "WHEN reason LIKE 'друг%' THEN 'другая роль' "
+            "WHEN reason LIKE 'старая%' THEN 'давность' "
+            "WHEN reason LIKE '%зарплат%' THEN 'зарплата' "
+            "WHEN reason LIKE 'формат%' OR reason='не удалёнка' THEN 'формат работы' "
+            "ELSE 'остальные фильтры' END AS category, COUNT(*) AS n FROM deliveries "
+            "WHERE user_id=? AND status='filtered' AND created_at>=? "
+            "GROUP BY category ORDER BY n DESC,category LIMIT 3",
+            (user_id, since),
+        )
+        return [(r[0], r[1]) for r in rows]
 
     def stats(self, user_id: int, days: int = 7) -> dict[str, int]:
         since = (utcnow() - timedelta(days=days)).isoformat()
@@ -703,12 +811,58 @@ class Database:
             (vacancy_uid, profile_hash, result, utcnow().isoformat()),
         )
 
+    def defer_ai_retry(self, user_id: int, uid: str) -> None:
+        row = self.conn.execute(
+            "SELECT attempts FROM ai_retries WHERE user_id=? AND vacancy_uid=?", (user_id, uid)
+        ).fetchone()
+        attempts = 1 + (row[0] if row else 0)
+        # Три цикла с ошибкой за срок жизни вакансии. После них повтор возможен
+        # только если объявление появится заново после срока хранения истории.
+        delay = (timedelta(hours=2), timedelta(hours=12), timedelta(days=30))[min(attempts, 3) - 1]
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ai_retries VALUES (?, ?, ?, ?)",
+            (user_id, uid, attempts, (utcnow() + delay).isoformat()),
+        )
+
+    def ai_retry_pending(self, user_id: int, uid: str) -> bool:
+        return bool(
+            self.conn.execute(
+                "SELECT 1 FROM ai_retries WHERE user_id=? AND vacancy_uid=? AND retry_at>?",
+                (user_id, uid, utcnow().isoformat()),
+            ).fetchone()
+        )
+
+    def pending_ai_retries(self, user_id: int) -> set[str]:
+        return {
+            r[0]
+            for r in self.conn.execute(
+                "SELECT vacancy_uid FROM ai_retries WHERE user_id=? AND retry_at>?",
+                (user_id, utcnow().isoformat()),
+            )
+        }
+
+    def clear_ai_retry(self, user_id: int, uid: str) -> None:
+        self.conn.execute(
+            "DELETE FROM ai_retries WHERE user_id=? AND vacancy_uid=?", (user_id, uid)
+        )
+
     def add_tokens(self, user_id: int, tokens: int) -> None:
         self.conn.execute(
             "INSERT INTO ai_usage(user_id, day, tokens) VALUES (?, ?, ?)"
             " ON CONFLICT(user_id, day) DO UPDATE SET tokens = tokens + excluded.tokens",
             (user_id, utcnow().date().isoformat(), tokens),
         )
+
+    def add_paid_tokens(self, tokens: int) -> None:
+        # Нулевой id зарезервирован для общей статистики без привязки к профилю.
+        self.conn.execute(
+            "INSERT INTO counters(user_id, day, key, n) VALUES (0, ?, 'paid_tokens', ?)"
+            " ON CONFLICT(user_id, day, key) DO UPDATE SET n = n + excluded.n",
+            (utcnow().date().isoformat(), tokens),
+        )
+
+    def paid_tokens_today(self) -> int:
+        return self.count_today(0, "paid_tokens")
 
     def tokens_today(self, user_id: int) -> int:
         row = self.conn.execute(
@@ -817,7 +971,7 @@ class Database:
         day = utcnow().date().isoformat()
         row = self.conn.execute(
             "SELECT COUNT(*) FROM deliveries WHERE user_id = ?"
-            " AND status IN ('sent', 'liked', 'disliked', 'queued') AND created_at >= ?",
+            " AND status IN ('sent', 'liked', 'disliked', 'queued', 'pending') AND created_at >= ?",
             (user_id, day),
         ).fetchone()
         return row[0]
@@ -829,7 +983,10 @@ class Database:
         q = self.conn.execute
         return {
             "users": q("SELECT COUNT(*) FROM users WHERE allowed = 1").fetchone()[0],
-            "active_week": q(
+            "active_week": q("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (week,)).fetchone()[
+                0
+            ],
+            "searched_week": q(
                 "SELECT COUNT(DISTINCT user_id) FROM deliveries WHERE created_at >= ?", (week,)
             ).fetchone()[0],
             "pro": q(

@@ -20,17 +20,19 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import BinaryIO
 
 from jobspybot.db import Database
+from jobspybot.private_files import private_tmp
 
 log = logging.getLogger(__name__)
 
 PREFIX = "jobspy-"
 SUFFIX = ".sqlite3.gz"
-#: Bot API принимает до 50 МБ, но файл читается в память — держим запас под MemoryMax=160M
-TELEGRAM_MAX_BYTES = 20 * 1024 * 1024
+#: У Bot API лимит 50 МБ. HTTPX читает файл частями, оставляем запас на границу.
+TELEGRAM_MAX_BYTES = 49_000_000
 
-SendFile = Callable[[str, bytes, str], Awaitable[None]]
+SendFile = Callable[[str, BinaryIO, str], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -46,6 +48,7 @@ class Backups:
         self.directory = directory
         self.keep = max(1, keep)
         self.last_error = ""
+        self._lock = asyncio.Lock()
 
     def copies(self) -> list[BackupInfo]:
         """Копии от новых к старым."""
@@ -58,25 +61,29 @@ class Backups:
         return sorted(items, key=lambda b: b.path.name, reverse=True)
 
     async def make(self, now: datetime | None = None) -> BackupInfo:
+        async with self._lock:
+            return await self._make(now)
+
+    async def _make(self, now: datetime | None) -> BackupInfo:
         now = now or datetime.now(UTC)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        name = f"{PREFIX}{now:%Y-%m-%d_%H%M%S}{SUFFIX}"
-        raw = self.directory / (name.removesuffix(".gz") + ".tmp")
-        target = self.directory / name
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        base = f"{PREFIX}{now:%Y-%m-%d_%H%M%S}"
+        target = self.directory / f"{base}{SUFFIX}"
+        number = 0
+        while target.exists():
+            number += 1
+            target = self.directory / f"{base}_{number:03d}{SUFFIX}"
         try:
-            # согласованная копия в отдельный файл; база маленькая — блокирует ненадолго
-            dest = sqlite3.connect(raw)
-            try:
-                self.db.conn.backup(dest)
-            finally:
-                dest.close()
-            await asyncio.to_thread(_gzip, raw, target)
+            # Файловую БД читаем отдельным соединением в рабочем потоке.
+            # In-memory база существует только в исходном соединении.
+            filename = self.db.conn.execute("PRAGMA database_list").fetchone()[2]
+            if filename:
+                await asyncio.to_thread(_backup_file, Path(filename), target)
+            else:
+                _snapshot(self.db.conn, target)
         except Exception as exc:
             self.last_error = f"{now:%d.%m %H:%M}: {exc!r}"
-            target.unlink(missing_ok=True)
             raise
-        finally:
-            raw.unlink(missing_ok=True)
         self.last_error = ""
         self.rotate()
         size = target.stat().st_size
@@ -90,11 +97,20 @@ class Backups:
         return removed
 
 
-def _gzip(src: Path, dst: Path) -> None:
-    tmp = dst.with_suffix(".part")
-    with src.open("rb") as fin, gzip.open(tmp, "wb", compresslevel=6) as fout:
-        shutil.copyfileobj(fin, fout, 1024 * 1024)
-    tmp.replace(dst)
+def _backup_file(source: Path, target: Path) -> None:
+    with contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
+        _snapshot(conn, target)
+
+
+def _snapshot(conn: sqlite3.Connection, target: Path) -> None:
+    with private_tmp(target.parent, ".tmp") as raw, private_tmp(target.parent, ".part") as tmp:
+        with contextlib.closing(sqlite3.connect(raw)) as dest:
+            conn.backup(dest, pages=256)
+            if dest.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("Ошибка проверки копии SQLite")
+        with raw.open("rb") as fin, gzip.open(tmp, "wb", compresslevel=6) as fout:
+            shutil.copyfileobj(fin, fout, 256 * 1024)
+        tmp.replace(target)
 
 
 def seconds_until(hour_utc: int, now: datetime | None = None) -> float:
@@ -113,7 +129,8 @@ async def run_and_send(backups: Backups, send: SendFile | None) -> BackupInfo:
             log.warning("backup %s too big for Telegram: %d bytes", info.path.name, info.size)
         else:
             caption = f"💾 Бэкап базы {info.at:%d.%m.%Y %H:%M} UTC, {info.size // 1024} КБ"
-            await send(info.path.name, info.path.read_bytes(), caption)
+            with info.path.open("rb") as stream:
+                await send(info.path.name, stream, caption)
     return info
 
 

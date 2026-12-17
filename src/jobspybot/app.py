@@ -50,6 +50,7 @@ def wire_ai(bot: Bot, ai: AIService) -> None:
     bot.on_profile_edit = ai.parse_profile_edit
     bot.on_followup = ai.followup
     ai.token_limit = bot.billing.ai_token_limit
+    ai.query_limit = lambda user: bot.billing.plan(user).max_queries
     # при нехватке общего бюджета ИИ остаток достаётся подписчикам
     ai.is_priority = lambda user: bot.billing.plan(user) is PRO
 
@@ -144,6 +145,7 @@ async def run(settings: Settings, runtime: Runtime | None = None) -> bool:
     billing = Billing(db, settings)
     bot = Bot(api, db, settings, list(sources), billing)
     pipeline = Pipeline(db, sources, bot, settings, billing=billing)
+    bot.on_older = pipeline.send_older
 
     # ошибки и важные события — админу в Telegram (#21)
     alerts = AdminAlerts(cooldown_s=settings.guard.alert_cooldown_min * 60)
