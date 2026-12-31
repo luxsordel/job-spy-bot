@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import ClassVar
 
@@ -22,6 +23,17 @@ _LEVELS = {
     "senior": Level.SENIOR,
     "lead": Level.LEAD,
 }
+
+_WORLDWIDE_OFFER = re.compile(
+    r"^[•*-]? *work remotely from anywhere in the world(?: on your own schedule)?[.;!]?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_RESTRICTION = re.compile(
+    r"\b(?:hybrid|on[- ]?site only|remote (?:only )?(?:in|within)|"
+    r"must (?:be based|reside|live|be located) in|"
+    r"candidates (?:based|located) in|only (?:available )?(?:in|from)|except|\w+ only[.!;]?$)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _text(value: object) -> str:
@@ -62,6 +74,22 @@ class GamingTracker(BoardFeed):
             country = _text(row.get("locationCountry"))
             location = _text(row.get("locationRaw")) or country
             remote, hybrid = row.get("isRemote"), row.get("isHybrid")
+            raw = row.get("description")
+            text = html_to_text(raw) if isinstance(raw, str) else ""
+            description = text[:4000]
+            # Город студии сам по себе не ограничивает явно предложенную работу из любой страны.
+            worldwide = (
+                remote is False
+                and hybrid is False
+                and bool(_WORLDWIDE_OFFER.search(text))
+                and (
+                    (location.lower() == "remote" and not country)
+                    or not re.search(r"\b(?:remote|only|hybrid)\b", location, re.IGNORECASE)
+                )
+                and not _RESTRICTION.search(text)
+            )
+            if worldwide:
+                remote = True
             formats = ()
             if remote is True:
                 formats = ("remote",)
@@ -70,13 +98,11 @@ class GamingTracker(BoardFeed):
             elif remote is False and hybrid is False:
                 formats = ("office",)
             region = country or location
-            restricted = remote is True and region.lower() not in ("", "remote")
+            restricted = remote is True and not worldwide and region.lower() not in ("", "remote")
             tools = row.get("tagsTools")
             skills = (
                 tuple(_text(t)[:60] for t in tools if _text(t)) if isinstance(tools, list) else ()
             )
-            raw = row.get("description")
-            description = html_to_text(raw)[:4000] if isinstance(raw, str) else ""
             jobs.append(
                 Vacancy(
                     self.name,

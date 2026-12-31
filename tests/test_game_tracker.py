@@ -88,6 +88,57 @@ def test_tracker_formats_and_location_are_conservative(settings):
     assert check(office, UserFilters(countries=["REMOTE"]), now=office.published_at)
 
 
+@pytest.mark.parametrize(
+    ("place", "country", "description"),
+    [
+        ("Remote", "", "Work remotely from anywhere in the world."),
+        ("", "", "<ul><li>Work remotely from anywhere in the world</li></ul>"),
+        (
+            "Tallinn, EE",
+            "Estonia",
+            "Work remotely from anywhere in the world on your own schedule;",
+        ),
+    ],
+)
+def test_tracker_worldwide_offer_passes_remote_filter(settings, place, country, description):
+    (job,) = parsed(
+        settings,
+        opening(
+            isRemote=False, locationRaw=place, locationCountry=country, description=description
+        ),
+    )
+    assert job.remote and job.work_formats == ("remote",) and not job.regions
+    assert job.location == place
+    filters = UserFilters(remote_only=True, countries=["REMOTE"], home_country="BY")
+    assert check(job, filters, now=job.published_at) is None
+    assert "удалённо" in render.vacancy_card(job)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"isHybrid": True},
+        {"locationRaw": "Remote, Canada", "locationCountry": "Canada"},
+        {"description": "You cannot work remotely from anywhere in the world."},
+        {"description": "Remote work possible."},
+        {"description": "Work remotely from anywhere in the world.\nRemote within Europe."},
+        {"description": "20 days remote working: Work from anywhere in the world."},
+        {"description": "Work remotely from anywhere in the world, except Canada."},
+        {"description": "Work remotely from anywhere in the world.\nMust be based in Canada."},
+    ],
+)
+def test_tracker_does_not_infer_worldwide_from_conflicting_or_vague_text(settings, changes):
+    row = opening(
+        isRemote=False,
+        locationRaw="",
+        locationCountry="",
+        description="Work remotely from anywhere in the world.",
+    )
+    (job,) = parsed(settings, row | changes)
+    assert job.remote is False
+    assert job.work_formats == (("hybrid",) if changes.get("isHybrid") else ("office",))
+
+
 async def test_tracker_shares_bounded_requests_without_personal_queries(settings):
     calls = []
 
